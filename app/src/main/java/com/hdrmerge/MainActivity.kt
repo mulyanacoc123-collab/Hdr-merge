@@ -1,0 +1,226 @@
+package com.hdrmerge
+
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)   // long jobs: keep the screen (and the process) alive
+        setContent { HdrApp() }
+    }
+}
+
+@Composable
+fun HdrApp(vm: MainVm = viewModel()) {
+    val pickFrames = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.onFramesPicked(it) }
+    val pickOne = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { vm.onSinglePicked(it) }
+    // Galeri: aplikasi galeri / pemilih foto sistem (DNG bertipe image/*)
+    val pickFramesGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { vm.onFramesPicked(it) }
+    val pickOneGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { vm.onSinglePicked(it) }
+
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                // preview tetap di atas (tidak ikut tergulung) saat studio aktif
+                if (vm.studioOn) StudioPreview(vm)
+                Column(
+                    Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("HDR Merge", style = MaterialTheme.typography.headlineMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(vm.mode == 0, { vm.mode = 0 }, { Text("Merge frame") }, enabled = !vm.running)
+                        FilterChip(vm.mode == 1, { vm.mode = 1 }, { Text("Studio DNG → JPEG") }, enabled = !vm.running)
+                    }
+
+                    if (vm.mode == 0) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton({ pickFrames.launch(arrayOf("*/*")) }, enabled = !vm.running) { Text("Tambah dari file") }
+                            OutlinedButton({ pickFramesGallery.launch("image/*") }, enabled = !vm.running) { Text("Tambah dari Galeri") }
+                        }
+                        if (vm.frames.isNotEmpty()) TextButton({ vm.clearFrames() }, enabled = !vm.running) { Text("Kosongkan daftar frame") }
+                        Text(
+                            if (vm.frames.isEmpty()) "Belum ada frame dipilih"
+                            else "${vm.frames.size} frame: " + vm.frames.joinToString { it.name.takeLast(26) },
+                            fontSize = 12.sp
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(vm.saveDng, { vm.saveDng = it }); Text("Hasil raw: simpan DNG HDR hasil merge")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(vm.saveJpg, { vm.saveJpg = it }); Text("Hasil proses: buka Studio JPEG setelah merge")
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton({ pickOne.launch(arrayOf("*/*")) }, enabled = !vm.running) { Text("Dari file") }
+                            OutlinedButton({ pickOneGallery.launch("image/*") }, enabled = !vm.running) { Text("Dari Galeri") }
+                        }
+                        Text(vm.single?.name ?: "Belum ada DNG dipilih", fontSize = 12.sp)
+                    }
+
+                    Button(vm::start, enabled = vm.canStart, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            when {
+                                vm.running -> "Memproses… (jangan tutup aplikasi)"
+                                vm.mode == 0 -> "Mulai merge"
+                                else -> "Buka studio"
+                            }
+                        )
+                    }
+                    if (vm.running) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+                    if (vm.log.isNotEmpty()) {
+                        Text(
+                            vm.log, fontFamily = FontFamily.Monospace, fontSize = 11.sp,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
+                        )
+                    }
+                    if (vm.studioOn) StudioControls(vm)
+                    vm.saved.forEach { Text("✔ Tersimpan: $it") }
+                }
+            }
+        }
+    }
+}
+
+/** bagian yang tetap di atas layar: preview (atau jendela 100%) + tombol cepat */
+@Composable
+private fun StudioPreview(vm: MainVm) {
+    val maxH = (LocalConfiguration.current.screenHeightDp * 0.40f).dp
+    var box by remember { mutableStateOf(IntSize.Zero) }
+    val crop = vm.crop
+    val shown = crop ?: (if (vm.showDefault) vm.defaultPreview ?: vm.preview else vm.preview)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        Box(Modifier.fillMaxWidth().height(maxH).onSizeChanged { box = it }, contentAlignment = Alignment.Center) {
+            shown?.let { bmp ->
+                Image(
+                    bmp, null,
+                    Modifier.fillMaxSize().pointerInput(shown, box) {
+                        detectTapGestures { o ->
+                            if (crop == null && box.width > 0 && box.height > 0) {
+                                // koordinat ketukan -> posisi di gambar (gambar di-Fit, jadi ada pinggiran kosong)
+                                val ar = bmp.width.toFloat() / bmp.height
+                                val bw = box.width.toFloat(); val bh = box.height.toFloat()
+                                val dw = if (bw / bh > ar) bh * ar else bw
+                                val dh = if (bw / bh > ar) bh else bw / ar
+                                val fx = (o.x - (bw - dw) / 2) / dw
+                                val fy = (o.y - (bh - dh) / 2) / dh
+                                if (fx in 0f..1f && fy in 0f..1f) vm.showCrop(fx, fy)
+                            }
+                        }
+                    },
+                    contentScale = ContentScale.Fit
+                )
+            }
+            if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(vm.showDefault, { vm.showDefault = !vm.showDefault }, { Text("Bandingkan netral") })
+            TextButton(vm::reset) { Text("Reset") }
+            TextButton(vm::autoWb) { Text("WB otomatis") }
+            if (crop != null) TextButton({ vm.closeCrop() }) { Text("Tutup 100%") }
+            else Text("Ketuk gambar = 100% (ikut refresh saat slider digeser)", fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun StudioControls(vm: MainVm) {
+    Text("Studio JPEG", style = MaterialTheme.typography.titleLarge)
+
+    Text("Preset awal", style = MaterialTheme.typography.titleSmall)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PRESETS.forEachIndexed { i, p -> FilterChip(vm.preset == i, { vm.applyPreset(i) }, { Text(p.name) }) }
+    }
+
+    GROUPS.forEachIndexed { i, (title, specs) ->
+        var open by remember { mutableStateOf(i == 0) }
+        TextButton({ open = !open }) { Text((if (open) "▼ " else "▶ ") + title) }
+        if (open) specs.forEach { s -> Knob(s.label, vm.vals[s.key] ?: s.def, s.min..s.max) { v -> vm.setVal(s.key, v) } }
+    }
+
+    // color mixer
+    var mixOpen by remember { mutableStateOf(false) }
+    var band by remember { mutableIntStateOf(3) }
+    TextButton({ mixOpen = !mixOpen }) { Text((if (mixOpen) "▼ " else "▶ ") + "Color mixer (hue / saturasi / luminance per warna)") }
+    if (mixOpen) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            BANDS.forEachIndexed { i, (k, name) ->
+                val used = MIXER_CH.any { (c, _) -> (vm.vals["mx_${k}_$c"] ?: 0f) != 0f }
+                FilterChip(band == i, { band = i }, { Text(if (used) "$name •" else name) })
+            }
+        }
+        val bk = BANDS[band].first
+        MIXER_CH.forEach { (c, n) ->
+            val key = "mx_${bk}_$c"
+            Knob("${BANDS[band].second}: $n", vm.vals[key] ?: 0f, -1f..1f) { v -> vm.setVal(key, v) }
+        }
+        TextButton({ vm.resetBand(bk) }) { Text("Reset ${BANDS[band].second}") }
+    }
+
+    Button(vm::saveJpeg, enabled = !vm.saving && !vm.running, modifier = Modifier.fillMaxWidth()) {
+        Text(if (vm.saving) "Menyimpan JPEG…" else "Simpan JPEG")
+    }
+    if (vm.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun Knob(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+    Column {
+        Text("$label: ${"%.2f".format(value)}", fontSize = 12.sp)
+        Slider(value, onChange, valueRange = range)
+    }
+}

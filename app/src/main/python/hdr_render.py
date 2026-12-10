@@ -1,0 +1,351 @@
+"""
+hdr_render.py v3 -- HDR linear DNG -> JPEG, "studio" session (preview / 100% window / save share the same look "globals").
+
+v3: (1) warna di luar gamut sRGB TIDAK lagi dipotong per kanal (itu penyebab bunga rata/kasar); chroma diturunkan pada hue dan terang yang sama
+    (gamut mapping di Lab), (2) color mixer 8 warna (hue / saturasi / luminance), (3) gradasi hue-vs-terang, kedalaman, tekstur, dehaze,
+    denoise chroma, (4) jangkauan slider lama diperbesar.
+"""
+import numpy as np, cv2, tifffile, json
+
+LOG = print                       # replaced by pipeline.py: progress lines go to a file that the app shows live
+
+
+def P(*a):
+    LOG(' '.join(str(x) for x in a))
+
+
+BANDS = ['red', 'orange', 'yellow', 'green', 'aqua', 'blue', 'purple', 'magenta']
+BAND_HUE = np.array([38, 65, 98, 135, 190, 262, 300, 335], np.float32)        # hue Lab (derajat)
+BAND_SIG = np.array([14, 13, 17, 24, 30, 24, 16, 24], np.float32)
+BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # arah gradasi: bagian terang bergeser ke arah kuning (hangat), bagian gelap sebaliknya
+
+DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
+                temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
+                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0)
+for _b in BANDS:
+    for _c in 'hslg':
+        DEFAULTS['mx_%s_%s' % (_b, _c)] = 0.0
+PROXY = 900                       # long side of the preview image, in pixels
+D65 = np.array([0.95047, 1, 1.08883], np.float32)
+X2S = np.array([[3.2404542, -1.5371385, -0.4985314], [-0.969266, 1.8760108, 0.041556], [0.0556434, -0.2040259, 1.0572252]], np.float32)
+S2X = np.linalg.inv(X2S).astype(np.float32)
+_S = {}                           # the session
+_D = 6 / 29
+
+
+def lum(x): return 0.2126 * x[..., 0] + 0.7152 * x[..., 1] + 0.0722 * x[..., 2]
+def sstep(t): t = np.clip(t, 0, 1); return t * t * (3 - 2 * t)
+
+
+def enc_s(x):
+    """linear -> sRGB, simetris untuk nilai negatif, TANPA memotong ke 0..1"""
+    s = np.sign(x); a = np.abs(x)
+    return (s * np.where(a <= 0.0031308, 12.92 * a, 1.055 * np.power(np.maximum(a, 1e-8), 1 / 2.4) - 0.055)).astype(np.float32)
+
+
+def dec_s(e):
+    s = np.sign(e); a = np.abs(e)
+    return (s * np.where(a <= 0.04045, a / 12.92, np.power((a + 0.055) / 1.055, 2.4))).astype(np.float32)
+
+
+def _f(t): return np.where(t > _D ** 3, np.cbrt(t), t / (3 * _D ** 2) + 4 / 29)
+def _finv(t): return np.where(t > _D, t ** 3, 3 * _D ** 2 * (t - 4 / 29))
+
+
+def rgb2lab(e):
+    f = _f((dec_s(e) @ S2X.T) / D65)
+    return ((116 * f[..., 1] - 16).astype(np.float32), (500 * (f[..., 0] - f[..., 1])).astype(np.float32), (200 * (f[..., 1] - f[..., 2])).astype(np.float32))
+
+
+def lab2lin(L, a, b):
+    fy = (L + 16) / 116
+    return (np.stack([_finv(fy + a / 500), _finv(fy), _finv(fy - b / 200)], -1) * D65) @ X2S.T
+
+
+def lab2rgb_gm(L, a, b):
+    """Lab -> sRGB. Di luar gamut: kurangi chroma (hue dan terang tetap), bukan memotong kanal. Hasilnya tetap bergradasi."""
+    rgb = lab2lin(L, a, b)
+    bad = (rgb.min(-1) < -1e-4) | (rgb.max(-1) > 1.0001)
+    if bad.any():
+        Lb, ab, bb = L[bad], a[bad], b[bad]
+        lo = np.zeros_like(Lb); hi = np.ones_like(Lb)
+        for _ in range(7):
+            mid = (lo + hi) / 2; r = lab2lin(Lb, ab * mid, bb * mid)
+            ok = (r.min(-1) >= -1e-4) & (r.max(-1) <= 1.0001)
+            lo = np.where(ok, mid, lo); hi = np.where(ok, hi, mid)
+        rgb[bad] = lab2lin(Lb, ab * lo, bb * lo)
+    return enc_s(np.clip(rgb, 0, 1))
+
+
+def guided(I, p, r, eps):
+    k = (2 * r + 1, 2 * r + 1); f = lambda a: cv2.boxFilter(a, -1, k, borderType=cv2.BORDER_REFLECT)
+    mI, mp = f(I), f(p); a = (f(I * p) - mI * mp) / (f(I * I) - mI * mI + eps); b = mp - a * mI
+    return f(a) * I + f(b)
+
+
+def params(js):
+    p = dict(DEFAULTS)
+    if js: p.update({k: float(v) for k, v in (json.loads(js) if isinstance(js, str) else js).items() if k in DEFAULTS})
+    return p
+
+
+# ------------------------------------------------------------------ loading / colour
+def read_dng(path):
+    with tifffile.TiffFile(path) as t:
+        pg = t.pages[0]; tg = pg.tags; d = pg.asarray().astype(np.float32) / 65535.
+        tv = lambda name, code: (tg[name] if name in tg else tg[code]).value
+        be = tv('BaselineExposure', 50730); be = be[0] / be[1]
+        desc = str(tg[270].value) if 270 in tg else ''
+        if 'hdr_peak_over_sat=' in desc: be = float(np.log2(float(desc.split('hdr_peak_over_sat=')[1].split()[0])))
+        an = tv('AsShotNeutral', 50728); neutral = np.array([an[0] / an[1], an[2] / an[3], an[4] / an[5]])
+        c = tv('ColorMatrix1', 50721); cm = (np.array(c[0::2], float) / np.array(c[1::2], float)).reshape(3, 3)
+        orient = int(tg[274].value) if 274 in tg else 1
+    cam = (d * 2.0 ** be).astype(np.float32)             # linear camera RGB, 1.0 = clip point of the brightest frame
+    if 'hdr_shoulder=' in desc:                           # sorotan ditekan saat disimpan (rentang adegan terlalu lebar untuk 16-bit linear): balikkan persis
+        x0, T = [float(v) for v in desc.split('hdr_shoulder=')[1].split()[0].split(',')]
+        M = cam.max(-1); big = M > x0; fct = np.ones_like(M); fct[big] = (x0 + T * np.expm1((M[big] - x0) / T)) / M[big]
+        cam *= fct[..., None]; del M, big, fct
+    k = {6: -1, 3: 2, 8: 1}.get(orient, 0)
+    if k: cam = np.ascontiguousarray(np.rot90(cam, k=k))   # upright
+    return cam, neutral, cm
+
+
+def apply_vig(cam, p, off=(0, 0), full=None):
+    """koreksi vignette (lensa ultrawide): gain radial 1 + vig*(r^2 / r^4), r = 1 di sudut gambar PENUH; plus koreksi warna sudut.
+    `off` / `full` = posisi jendela dan ukuran gambar penuh (W, H), supaya jendela 100% dan gambar simpan sama."""
+    if p['vig'] == 0 and p['vig_g'] == 0 and p['vig_b'] == 0: return cam
+    h, w = cam.shape[:2]; W, H = full or (w, h); d = 0.5 * float(np.hypot(W, H)); s = p['vig_shape']
+    x2 = ((np.arange(w, dtype=np.float32) + off[0] - W / 2) / d) ** 2
+    out = np.empty_like(cam)
+    for r0 in range(0, h, 400):
+        r1 = min(h, r0 + 400); y2 = ((np.arange(r0, r1, dtype=np.float32) + off[1] - H / 2) / d) ** 2
+        r2 = y2[:, None] + x2[None, :]
+        g = 1 + p['vig'] * (0.5 * (1 - s) * r2 + 0.5 * (1 + s) * r2 * r2)
+        out[r0:r1, :, 0] = cam[r0:r1, :, 0] * g * (1 + 0.2 * p['vig_b'] * r2)
+        out[r0:r1, :, 1] = cam[r0:r1, :, 1] * g * (1 - 0.3 * p['vig_g'] * r2)
+        out[r0:r1, :, 2] = cam[r0:r1, :, 2] * g * (1 - 0.2 * p['vig_b'] * r2)
+    return out
+
+
+def cam_to_lin(cam, p, off=(0, 0), full=None):
+    """camera RGB -> linear sRGB; suhu / tint bekerja pada white balance kamera (sebelum matriks warna).
+    Warna jenuh di luar gamut sRGB (komponen negatif, mis. bunga magenta) TIDAK dipotong per kanal: chroma diturunkan menuju abu-abu dengan
+    luminans yang sama, secukupnya agar kanal terkecil tepat 0. Hasilnya kontinu, gradasi luminansnya utuh dan hue tidak melenceng."""
+    cam = apply_vig(cam, p, off, full)
+    neutral, cm = _S['neutral'], _S['cm']
+    gains = np.array([2 ** (0.45 * p['temp']), 2 ** (-0.3 * p['tint']), 2 ** (-0.45 * p['temp'])])
+    d65n = cm @ D65; d65n = d65n / d65n[1]
+    lin = ((((cam * gains / neutral) * d65n) @ np.linalg.inv(cm).T) @ X2S.T).astype(np.float32)
+    Y = np.maximum(lum(lin), 0)[..., None]; mn = lin.min(-1, keepdims=True)
+    k = np.where(mn < 0, Y / np.maximum(Y - mn, 1e-9), 1.0).astype(np.float32)
+    return np.maximum(Y + k * (lin - Y), 0).astype(np.float32)
+
+
+def denoise(x, p):
+    """luma non-local-means in a variance-stabilised domain (dark areas only) + chroma smoothing"""
+    Y = np.clip(lum(x), 0, None).astype(np.float32)
+    if p['denoise'] > 0.01:
+        z = 2.0 * np.sqrt(Y * 960. + 0.375)
+        d8 = cv2.fastNlMeansDenoising(np.clip(z * 4.0, 0, 255).astype(np.uint8), None, h=3.0 * p['denoise'], templateWindowSize=5, searchWindowSize=15)
+        Yd = np.clip(((d8.astype(np.float32) / 8.0) ** 2 - 0.375) / 960., 0, None)
+        w = 1 - sstep((Y - 0.6) / 0.5); Yn = Yd * w + Y * (1 - w)
+    else:
+        Yn = Y
+    ratio = x / np.maximum(Y, 1e-4)[..., None]
+    sg = 3.0 + 2.0 * max(p['cdenoise'] - 1.0, 0.0)
+    rs = cv2.GaussianBlur(x, (0, 0), sg) / np.maximum(cv2.GaussianBlur(Y, (0, 0), sg), 1e-4)[..., None]
+    cd = max(p['cdenoise'], 0.05)                                                   # denoise warna: makin besar = jangkauan terang dan radius makin lebar (malam)
+    wc = np.clip(Y / (0.02 * cd ** 2), 0, 1)[..., None]
+    if cd > 1.0:                                                                     # area sangat gelap: warna diambil dari rata-rata wilayah lebar (bercak warna hilang)
+        s2 = 10.0 + 4.0 * (cd - 1.0)
+        rs2 = cv2.GaussianBlur(x, (0, 0), s2) / np.maximum(cv2.GaussianBlur(Y, (0, 0), s2), 1e-4)[..., None]
+        wv = np.clip(Y / (0.006 * cd ** 2), 0, 1)[..., None]
+        rs = rs * wv + rs2 * (1 - wv)
+    return ((ratio * wc + rs * (1 - wc)) * Yn[..., None]).astype(np.float32)
+
+
+# ------------------------------------------------------------------ tone / finishing / colour
+def tonemap(x, p, G, r=None):
+    """Durand-style base/detail tone mapping. Missing entries of G are measured on this image (the proxy) and stored."""
+    Y = np.clip(lum(x), 1e-5, None).astype(np.float32)
+    if 's' not in G: G['s'] = DEFAULTS['key'] / float(np.median(Y))          # tone decisions never depend on the brightness slider
+    x = x * G['s']; Y = Y * G['s']
+    L = np.log2(Y); r = r or max(8, int(0.02 * max(L.shape)))
+    base = guided(L, L, r, 0.35 ** 2); det = L - base
+    if 'piv' not in G:
+        lo, hi = np.percentile(base[::4, ::4], [0.5, 99.5]); G['piv'] = float(np.median(base[::4, ::4]))
+        G['c'] = float(np.clip(p['rng'] / max(hi - lo, 1e-3), 0.25, 1.4)); G['range'] = float(hi - lo)
+    piv, c = G['piv'], G['c']
+    base2 = piv + (base - piv) * c
+    dg = 1.0 + 0.25 * sstep((base - (piv - 6)) / 3)
+    if 'norm' not in G:                                                       # exposure normalisation measured WITHOUT the shadows/highlights sliders
+        G['norm'] = 0.75 / float(np.percentile(np.power(2.0, base2 + dg * det)[::4, ::4], 90))
+    base2 = base2 + p['shadows'] * sstep((piv - base + 1.0) / 3.0) - p['highlights'] * sstep((base - piv + 1.0) / 3.0)
+    Yo = np.power(2.0, base2 + dg * det) * (G['norm'] * p['key'] / DEFAULTS['key'])
+    yl = Yo * (1 + Yo / 9.0) / (1 + Yo)
+    ratio = x / Y[..., None]; ratio = 1 + (ratio - 1) * 1.12
+    return np.clip(enc_s(ratio * yl[..., None]), -0.5, 1.5)                  # tidak dipotong ke 0..1: gamut mapping di akhir (pop)
+
+
+def defringe(e, strength):
+    ycc = cv2.cvtColor(e, cv2.COLOR_RGB2YCrCb); Y = ycc[..., 0]
+    g = np.hypot(cv2.Sobel(cv2.GaussianBlur(Y, (0, 0), 1.0), cv2.CV_32F, 1, 0), cv2.Sobel(cv2.GaussianBlur(Y, (0, 0), 1.0), cv2.CV_32F, 0, 1))
+    w = sstep(g / 0.25); w = cv2.dilate(w, np.ones((7, 7), np.uint8)); w = cv2.GaussianBlur(w, (0, 0), 2.0)[..., None] * 0.9 * min(strength, 1.0)
+    c = ycc[..., 1:].copy()
+    for _ in range(2): c = np.stack([cv2.medianBlur(np.ascontiguousarray(c[..., i]), 5) for i in range(2)], -1)
+    c = cv2.GaussianBlur(c, (0, 0), 1.2)
+    ycc[..., 1:] = ycc[..., 1:] * (1 - w) + c * w
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+
+
+def finish(e, p, G, H=None, sharpen=False):
+    ycc = cv2.cvtColor(e, cv2.COLOR_RGB2YCrCb); Y = np.clip(ycc[..., 0], 0, 1)
+    if 'bp' not in G: G['bp'] = float(np.percentile(Y[::4, ::4], 0.3)) * 0.9
+    bp = G['bp'] + 0.10 * p['blackpt']; Y = np.clip((Y - bp) / (1 - bp), 0, 1)                             # de-fog: black point
+    H = H or max(Y.shape)
+    if p['dehaze'] > 0.001:                                                                                 # dehaze: kurangi "kabut" lokal (nilai terendah per wilayah)
+        s = max(1, int(H / 300)); sm = cv2.resize(Y, None, fx=1.0 / s, fy=1.0 / s, interpolation=cv2.INTER_AREA)
+        mn = cv2.GaussianBlur(cv2.erode(sm, np.ones((9, 9), np.uint8)), (0, 0), 6.0)
+        mn = cv2.resize(mn, (Y.shape[1], Y.shape[0]), interpolation=cv2.INTER_LINEAR); d = 0.45 * p['dehaze']
+        Y = np.clip((Y - d * mn) / np.maximum(1 - d * mn, 0.2), 0, 1)
+    for r, g in ((int(0.012 * H), 0.8 * p['clarity']), (int(0.05 * H), 1.0 * p['clarity']), (max(2, int(0.0035 * H)), 0.9 * p['texture'])):   # clarity (2 skala) + tekstur (halus)
+        if g != 0: Y = np.clip(Y + g * (Y - guided(Y, Y, max(r, 2), 0.03 ** 2 if r > 0.004 * H else 0.02 ** 2)), 0, 1)
+    cr, cb = ycc[..., 1] - 0.5, ycc[..., 2] - 0.5
+    sat = 1.06 * p['sat'] * (1 + 0.15 * p['dehaze'])
+    if p['vibrance'] > 0: sat = sat * (1 + p['vibrance'] * (1 - np.clip(np.hypot(cr, cb) / 0.15, 0, 1)))   # vibrance: mostly the dull colours
+    ycc[..., 1], ycc[..., 2] = 0.5 + cr * sat, 0.5 + cb * sat
+    Y = np.clip(Y + (0.12 + p['midtone']) * Y * (1 - Y), 0, 1)                                              # midtone lift
+    if p['contrast'] != 0: Y = np.clip(Y + p['contrast'] * 1.0 * (sstep(Y) - Y), 0, 1)                    # S-curve
+    if p['depth'] != 0: Y = np.clip(Y * np.maximum(1 - p['depth'] * 0.5 * (1 - sstep(Y / 0.6)), 0.15), 0, 1)             # kedalaman: bagian gelap-menengah lebih dalam
+    Y = Y * (0.85 + 0.15 * sstep(Y / 0.2))                                                                   # smooth, slightly darker toe
+    if sharpen and p['sharp'] > 0:
+        gd = np.clip(Y / 0.15, 0, 1); b1 = cv2.GaussianBlur(Y, (0, 0), 1.1); b2 = cv2.GaussianBlur(Y, (0, 0), 3.0)
+        Y = np.clip(Y + gd * p['sharp'] * (0.9 * (Y - b1) + 0.35 * (b1 - b2)), 0, 1)                      # edge sharpening, guarded in the dark
+    ycc[..., 0] = Y
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)                                                            # TIDAK dipotong: gamut mapping di pop()
+
+
+def hue_w(h, c, s): d = np.abs((h - c + 180) % 360 - 180); return np.exp(-0.5 * (d / s) ** 2)
+
+
+def band_weights(h):
+    """bobot hue 8 warna (jumlah <= 1, halus), dipakai color mixer"""
+    g = [np.exp(-0.5 * (np.abs((h - BAND_HUE[i] + 180) % 360 - 180) / BAND_SIG[i]) ** 2) for i in range(8)]
+    tot = sum(g); cover = np.clip(tot, 0, 1); tot = np.maximum(tot, 1e-6)
+    return [gi / tot * cover for gi in g]
+
+
+def _pop_block(e, p, G, full):
+    L, a, b = rgb2lab(e)
+    if full and p['cdenoise'] > 0.01:                                                    # denoise chroma, tepi mengikuti terang
+        r = 3 if p['cdenoise'] <= 1 else 5; k = min(p['cdenoise'], 1.0) * 0.85; g = L / 100.
+        a = a * (1 - k) + guided(g, a, r, 0.03 ** 2) * k; b = b * (1 - k) + guided(g, b, r, 0.03 ** 2) * k
+    if 'k' not in G:
+        C = np.hypot(a, b); mid = (L > 25) & (L < 85) & (C > 2); G['k'] = float(np.clip(np.median(C[mid]) / 9.0, 0.3, 1.0)) if mid.any() else 1.0
+    k = G['k']
+    a_s = cv2.GaussianBlur(a, (0, 0), 2.0); b_s = cv2.GaussianBlur(b, (0, 0), 2.0); Cs = np.hypot(a_s, b_s); Ls = cv2.GaussianBlur(L, (0, 0), 2.0)
+    hs = (np.degrees(np.arctan2(b_s, a_s)) + 360) % 360
+    gate = sstep((Cs - 9 * k) / (9 * k)) * sstep((Ls - 22) / 14) * (1 - sstep((Cs - 48 * k) / (22 * k)))
+    wg = hue_w(hs, 130, 26) * gate
+    wr = np.clip(hue_w(hs, 28, 16) + hue_w(hs, 345, 16), 0, 1) * sstep((Cs - 16 * k) / (10 * k)) * sstep((Ls - 30) / 14) * (1 - sstep((Cs - 55 * k) / (20 * k)))
+    ws = hue_w(hs, 205, 22) * sstep((Cs - 6 * k) / (6 * k)) * sstep((Ls - 60) / 20)
+    boost = p['pop'] * (0.45 * wg * p['pop_green'] + 0.30 * wr * p['pop_red'] + 0.30 * ws * p['pop_sky'])
+    scale = 1 + cv2.GaussianBlur(boost, (0, 0), 1.0) * (0.5 + 0.5 * sstep((Ls - 10) / 22))      # hanya BOOST yang diredam di gelap (dulu seluruh chroma ikut turun)
+    if p['depth'] != 0: scale = scale * (1 + p['depth'] * 0.7 * (1 - sstep(Ls / 60)) * sstep(Ls / 6))   # warna gelap-menengah lebih pekat
+    dh = 0.0; ds = 0.0; dl = 0.0
+    mixing = any(p['mx_%s_%s' % (bn, c)] != 0 for bn in BANDS for c in 'hslg')
+    if mixing or p['hue_l'] != 0:
+        wC = sstep(Cs / 6.0); W = band_weights(hs); t = np.clip((Ls - 45) / 40, -1, 1)           # t: -1 gelap ... +1 terang
+        for i, bn in enumerate(BANDS):
+            g_i = p['hue_l'] + p['mx_%s_g' % bn]                                                 # gradasi: slider global + per warna
+            dh = dh + W[i] * (30.0 * p['mx_%s_h' % bn] + BAND_DIR[i] * 22.0 * g_i * t)
+            ds = ds + W[i] * p['mx_%s_s' % bn]; dl = dl + W[i] * (22.0 * p['mx_%s_l' % bn])
+        dh = dh * wC; ds = ds * wC; dl = dl * wC
+        scale = scale * np.clip(1 + ds * 0.9, 0, None)
+        th = np.radians(dh); ct, st = np.cos(th), np.sin(th)
+        a, b = a * ct - b * st, a * st + b * ct
+        L = L + dl
+    return lab2rgb_gm(np.clip(L, 0, 100), a * scale, b * scale)
+
+
+def pop(e, p, G, full=False):
+    """warna selektif + color mixer + gamut mapping. Gambar penuh diproses per strip (hemat memori)."""
+    H = e.shape[0]; step = 800 if full else H; m = 16 if full else 0
+    out = np.empty(e.shape, np.float32)
+    for r0 in range(0, H, step):
+        r1 = min(H, r0 + step); s0 = max(0, r0 - m); s1 = min(H, r1 + m)
+        out[r0:r1] = _pop_block(e[s0:s1], p, G, full)[r0 - s0:r0 - s0 + (r1 - r0)]
+    return out
+
+
+def render_img(x, p, G, full=False, r=None, H=None):
+    """x: linear sRGB, upright. full=False: proxy (no defringe/sharpening: they only make sense at pixel level)"""
+    e = tonemap(x, p, G, r=r)
+    if full and p['defringe'] > 0: e = defringe(e, p['defringe'])
+    e = finish(e, p, G, H=H, sharpen=full)
+    return pop(e, p, G, full)
+
+
+def write_jpg(e, out, q=92, dither=False):
+    if dither: e = np.clip(e + (np.random.default_rng(0).random(e.shape, dtype=np.float32) - 0.5) / 255., 0, 1)
+    cv2.imwrite(out, cv2.cvtColor((np.clip(e, 0, 1) * 255 + 0.5).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, q])
+
+
+# ------------------------------------------------------------------ session API
+def open_dng(path):
+    cam, neutral, cm = read_dng(path)
+    sc = PROXY / max(cam.shape[:2])
+    _GC.clear(); _S.clear(); _S.update(cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
+    P('studio: %dx%d px loaded, preview %dx%d' % (cam.shape[1], cam.shape[0], _S['proxy'].shape[1], _S['proxy'].shape[0]))
+    d = cam[::8, ::8]; mx = d.max(-1)
+    P('diag: opencv %s numpy %s | max-kanal p1 %.5f p50 %.4f p99 %.3f maks %.1f | piksel < 0.002: %.0f%%' % (cv2.__version__, np.__version__, np.percentile(mx, 1), np.percentile(mx, 50), np.percentile(mx, 99), mx.max(), 100 * float((mx < 0.002).mean())))
+
+
+_GC = {}
+
+
+def _globals(p):
+    """statistik tampilan, diukur sekali di proxy dengan semua slider netral (hanya kompresi rentang dan WB yang mengubahnya)"""
+    key = (round(p['rng'], 3), round(p['temp'], 3), round(p['tint'], 3))
+    if key not in _GC:
+        pn = dict(DEFAULTS); pn.update(rng=p['rng'], temp=p['temp'], tint=p['tint'])
+        G = {}; render_img(cam_to_lin(_S['proxy'], pn), pn, G, full=False); _GC[key] = G
+    return _GC[key]
+
+
+def _proxy(p):
+    G = _globals(p)
+    return render_img(cam_to_lin(_S['proxy'], p), p, G, full=False), G
+
+
+def preview(js, out):
+    p = params(js); e, G = _proxy(p); write_jpg(e, out, 90); return json.dumps(dict(G, w=e.shape[1], h=e.shape[0]))
+
+
+def crop(js, fx, fy, out, size=900, margin=96):
+    p = params(js); G = _globals(p)
+    cam = _S['cam']; Hh, Ww = cam.shape[:2]
+    x0 = int(np.clip(int(fx * Ww) - size // 2, 0, max(Ww - size, 0))); y0 = int(np.clip(int(fy * Hh) - size // 2, 0, max(Hh - size, 0)))
+    X0, Y0, X1, Y1 = max(0, x0 - margin), max(0, y0 - margin), min(Ww, x0 + size + margin), min(Hh, y0 + size + margin)
+    x = denoise(cam_to_lin(cam[Y0:Y1, X0:X1], p, off=(X0, Y0), full=(Ww, Hh)), p)
+    e = render_img(x, p, G, full=True, r=max(8, int(0.02 * max(Hh, Ww))), H=max(Hh, Ww))
+    e = e[y0 - Y0:y0 - Y0 + min(size, Hh), x0 - X0:x0 - X0 + min(size, Ww)]
+    write_jpg(e, out, 95)
+
+
+def save(js, out):
+    p = params(js); G = _globals(p)
+    x = denoise(cam_to_lin(_S['cam'], p), p)
+    e = render_img(x, p, G, full=True)
+    write_jpg(e, out, 95, dither=True)
+    Yf = lum(e); P('done: p1 %.3f median %.3f p99 %.3f' % tuple(np.percentile(Yf[::4, ::4], [1, 50, 99])))
+
+
+def auto_wb():
+    """rough gray-world estimate on the mid-tones of the proxy -> suggested temperature / tint slider values"""
+    p = dict(DEFAULTS); x = cam_to_lin(_S['proxy'], p); Y = lum(x); Ym = np.median(Y)
+    m = (Y > 0.4 * Ym) & (Y < 3 * Ym)
+    R, Gc, B = [float(x[..., i][m].mean()) for i in range(3)]
+    sR, sB = Gc / R, Gc / B
+    t = float(np.clip(np.log2(sR / sB) / 0.9, -1, 1)); ti = float(np.clip(0.5 * np.log2(sR * sB) / 0.3, -1, 1))
+    return json.dumps(dict(temp=round(t, 2), tint=round(ti, 2)))

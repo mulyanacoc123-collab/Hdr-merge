@@ -1,0 +1,7 @@
+build/
+.gradle/
+dist/
+local.properties
+.idea/
+*.apk
+/*.zip
