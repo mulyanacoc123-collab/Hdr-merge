@@ -108,7 +108,7 @@ fun CameraScreen(vm: MainVm) {
             if (cam.status.isNotEmpty()) Text(cam.status, color = Color.White, fontSize = 12.sp,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
             if (showSettings) CamSettings(vm, Modifier.align(Alignment.TopCenter)) { showLog = !showLog; showSettings = false }
-            if (showLog) Text(cam.lines.takeLast(14).joinToString("\n"), color = Color(0xFF9EFF9E), fontSize = 9.sp, fontFamily = FontFamily.Monospace,
+            if (showLog) Text(cam.lines.takeLast(22).joinToString("\n"), color = Color(0xFF9EFF9E), fontSize = 9.sp, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(top = 28.dp).background(Color(0xAA000000)).padding(6.dp).clickable { showLog = false })
         }
 
@@ -139,7 +139,7 @@ fun CameraScreen(vm: MainVm) {
         // ---- rana
         Row(Modifier.fillMaxWidth().padding(bottom = 24.dp, top = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF222222)).border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(10.dp))
-                .clickable { cam.openStudio() }, contentAlignment = Alignment.Center) {
+                .clickable { if (cam.queue > 0) showLog = true else cam.openStudio() }, contentAlignment = Alignment.Center) {
                 cam.thumb?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
                 if (cam.queue > 0) Text("${cam.queue}", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).clip(CircleShape).background(Gold).padding(horizontal = 6.dp))
@@ -194,10 +194,13 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
                 l.rawOpts.forEachIndexed { i, o -> FilterChip(i == cam.optIdx, { cam.selectOpt(i) }, { Text(o.label, fontSize = 11.sp) }) }
             }
         }
-        Row(Modifier.padding(top = 8.dp)) {
+        Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState())) {
             TextButton({ cam.diag() }, enabled = !cam.capturing) { Text("Diagnostik RAW", color = Gold) }
             TextButton(onLog) { Text("Log", color = Color.White) }
+            TextButton({ cam.exportLog() }) { Text("Simpan log", color = Color.White) }
         }
+        val tmp = remember { cam.tempMb() }
+        TextButton({ cam.cleanTemp() }, enabled = cam.queue == 0 && !cam.capturing) { Text("Bersihkan data sementara (~$tmp MB)", color = Color.White) }
         Text("Diagnostik: arahkan ke adegan biasa yang terang, HP diam. Hasil: 2 zip di Download/HdrMerge (kirim yang 'ringkas').",
             color = Dim, fontSize = 11.sp)
     }

@@ -2,7 +2,7 @@
 Format: RAW_SENSOR (16-bit), RAW10 (4 piksel / 5 byte), RAW12 (2 piksel / 3 byte); rowStride dari kamera dihormati.
 Semua pola CFA dijadikan RGGB dengan memotong 1 baris/kolom (hdr_merge mengasumsikan RGGB).
 diag(): laporan lengkap untuk RAW yang rusak (ukuran buffer, stride, statistik kanal, profil baris/kolom, geseran antar pita, quick-look)."""
-import numpy as np, cv2, tifffile, json, glob, os, time, zipfile, shutil
+import numpy as np, cv2, tifffile, json, glob, os, time, zipfile, shutil, tempfile
 import hdr_merge, hdr_render
 
 LOG = print
@@ -20,10 +20,39 @@ def row_bytes(fmt, w):
     return {'RAW_SENSOR': 2 * w, 'RAW10': w * 5 // 4, 'RAW12': w * 3 // 2}[fmt]
 
 
-def unpack(raw_path, m, report=None):
-    """buffer mentah -> (h, w) uint16. Buffer pendek diisi nol (dilaporkan)."""
+def detect_layout(buf, m, report=None):
+    """v17: HAL OnePlus 8 (ultrawide) melaporkan RAW10 4656x3496 / rowStride 5824, padahal data sebenarnya 3200x2400 rapat
+    (stride 4000) di awal buffer dan sisanya nol. Bila ekor buffer kosong, ukuran dan stride asli dicari dari data:
+    panjang data = stride x tinggi, aspek mendekati yang dilaporkan, dan baris berwarna sama (jarak 2 baris) paling mirip."""
     w, h, rs, fmt = int(m['w']), int(m['h']), int(m['rowStride']), m['format']
-    rb = row_bytes(fmt, w); buf = np.fromfile(raw_path, np.uint8)
+    nz = np.flatnonzero(buf[::16])
+    if nz.size == 0: return m
+    L = int(nz[-1]) * 16; L += int(np.flatnonzero(buf[L:L + 16])[-1]) + 1 if np.any(buf[L:L + 16]) else 0
+    full = rs * (h - 1) + row_bytes(fmt, w)
+    if L >= 0.97 * full: return m
+    seg = buf[:min(L, 1_500_000)].astype(np.float32); ar = w / h; best = None
+    for w2 in range(256, w + 1, 8):
+        S = row_bytes(fmt, w2)
+        for S2 in sorted({S, (S + 15) // 16 * 16, (S + 63) // 64 * 64}):
+            h2 = int(round(L / S2))
+            if h2 < 64 or abs(L - S2 * h2) > 16 or abs((w2 / h2) / ar - 1) > 0.12 or 2 * S2 >= seg.size: continue
+            sc = float(np.abs(seg[:-2 * S2:3] - seg[2 * S2::3]).mean()) / max(float(np.abs(seg[:-1:3] - seg[1::3]).mean()), 1e-3)
+            sc += 0.01 * (S2 - S) / S2                                      # sama skornya: pilih tanpa padding (lebar terbesar)
+            if best is None or sc < best[0]: best = (sc, w2, h2, S2)
+    if best is None:
+        if report is not None: report.append('PERINGATAN: data hanya %d dari %d byte, tata letak asli tidak ditemukan' % (L, full))
+        return m
+    sc, w2, h2, S2 = best
+    if report is not None: report.append('TATA LETAK DIPERBAIKI: kamera melaporkan %dx%d stride %d, data sebenarnya %dx%d stride %d (%d byte, skor %.2f)' % (w, h, rs, w2, h2, S2, L, sc))
+    return dict(m, w=w2, h=h2, rowStride=S2, reported='%dx%d/%d' % (w, h, rs))
+
+
+def unpack(raw_path, m, report=None, fix=True):
+    """buffer mentah -> (h, w) uint16. Buffer pendek diisi nol (dilaporkan). fix: periksa tata letak sebenarnya (lihat detect_layout)."""
+    buf = np.fromfile(raw_path, np.uint8)
+    if fix: m.update(detect_layout(buf, m, report))
+    w, h, rs, fmt = int(m['w']), int(m['h']), int(m['rowStride']), m['format']
+    rb = row_bytes(fmt, w)
     need = rs * (h - 1) + rb
     msg = '%s %dx%d rowStride %d (minimal %d, padding %d byte/baris), buffer %d byte (perlu %d)%s' % (
         fmt, w, h, rs, rb, rs - rb, buf.size, need, '' if buf.size >= need else '  <-- BUFFER KURANG')
@@ -51,6 +80,17 @@ def to_rggb(a, m):
 
 
 def _rat(vals, den=10000): return tuple(x for v in vals for x in (int(round(float(v) * den)), den))
+
+
+def bin2(a, white):
+    """setengah resolusi tetap mosaik RGGB (rata-rata 2x2 piksel warna sama). Blok yang punya piksel clip -> tetap clip (merge mengenalinya)"""
+    h, w = a.shape; a = a[:h // 4 * 4, :w // 4 * 4]; out = np.empty((h // 4 * 2, w // 4 * 2), np.uint16)
+    for y in (0, 1):
+        for x in (0, 1):
+            p = a[y::2, x::2]; q = [p[0::2, 0::2], p[0::2, 1::2], p[1::2, 0::2], p[1::2, 1::2]]
+            v = (sum(t.astype(np.float32) for t in q) / 4 + 0.5).astype(np.uint16)
+            out[y::2, x::2] = np.where(np.maximum.reduce(q) >= white - 1, np.uint16(white), v)
+    return out
 
 
 def write_dng(path, a, m, bl):
@@ -84,28 +124,39 @@ def _stats(a, m, bl):
     return ' ; '.join(s)
 
 
-def ingest(burst_dir):
-    """semua frame .raw + .json di burst_dir -> burst_dir/dng/*.dng (nama memuat ISO; eksposur tetap diukur dari data)"""
+def ingest(burst_dir, half=False):
+    """semua frame .raw + .json di burst_dir -> burst_dir/dng/*.dng (nama memuat ISO; eksposur tetap diukur dari data).
+    half: mosaik dirata-rata 2x2 (4x lebih cepat, noise lebih rendah, resolusi setengah)"""
     out = os.path.join(burst_dir, 'dng'); os.makedirs(out, exist_ok=True)
     fr = _metas(burst_dir); assert len(fr) >= 2, 'burst butuh minimal 2 frame (ada %d)' % len(fr)
     for i, (rf, m) in enumerate(fr):
         t = time.time(); rep = []
         a, bl = to_rggb(unpack(rf, m, rep), m)
+        if half: a = bin2(a, int(m['white']))
         name = 'cam_%02d_iso%d_%dus.dng' % (i, int(m['iso']), int(m['exp_ns']) // 1000)
         write_dng(os.path.join(out, name), a, m, bl)
-        P('frame %d: %s | ISO %d %.2f ms (target EV %+.1f) | CFA %s black %s white %d | %.1fs' % (
-            i + 1, rep[0], int(m['iso']), m['exp_ns'] / 1e6, float(m.get('ev', 0)), CFA_NAMES.get(int(m.get('cfa', 0))),
+        for x in rep[:-1]: P('   ' + x)
+        P('frame %d: %s | %dx%d | ISO %d %.2f ms (target EV %+.1f) | CFA %s black %s white %d | %.1fs' % (
+            i + 1, rep[-1], a.shape[1], a.shape[0], int(m['iso']), m['exp_ns'] / 1e6, float(m.get('ev', 0)), CFA_NAMES.get(int(m.get('cfa', 0))),
             '/'.join('%.0f' % x for x in bl), int(m['white']), time.time() - t))
         P('   ' + _stats(a, m, bl))
         os.remove(rf)                                                        # hemat ruang: DNG sudah menyimpan datanya
     return out
 
 
+def clean_tmp():
+    """sisa file sementara merge (mm_*) dari proses yang terhenti (aplikasi ditutup paksa / kehabisan memori)"""
+    n = 0
+    for d in glob.glob(os.path.join(tempfile.gettempdir(), 'mm_*')):
+        shutil.rmtree(d, ignore_errors=True); n += 1
+    if n: P('dibersihkan: %d folder sementara lama' % n)
+
+
 def process(burst_dir, out_dng, out_jpg, js, scale=1.0):
-    t0 = time.time()
-    fd = ingest(burst_dir); P('ingest selesai %.1fs' % (time.time() - t0))
+    t0 = time.time(); clean_tmp(); half = scale < 0.99
+    fd = ingest(burst_dir, half); P('ingest selesai %.1fs%s' % (time.time() - t0, ' (setengah resolusi)' if half else ''))
     t1 = time.time(); hdr_merge.merge(fd, out_dng); P('merge selesai %.1fs' % (time.time() - t1))
-    t2 = time.time(); hdr_render.open_dng(out_dng, scale); hdr_render.save(js, out_jpg); hdr_render.close()
+    t2 = time.time(); hdr_render.open_dng(out_dng, 1.0); hdr_render.save(js, out_jpg); hdr_render.close()
     P('render JPEG (skala %.2f) selesai %.1fs | total %.1fs' % (scale, time.time() - t2, time.time() - t0))
     shutil.rmtree(fd, ignore_errors=True)
 
@@ -157,6 +208,7 @@ def diag(diag_dir, small_zip, full_zip):
             shutil.copy(rf[:-4] + '.json', os.path.join(small, tag + '.json'))
             try:
                 r = []; a = unpack(rf, m, r); rep += ['   ' + x for x in r]
+                with open(os.path.join(small, tag + '.json'), 'w') as jf: json.dump(m, jf, indent=1)
                 rep.append('   ISO %d, %.2f ms, CFA %s, black %s, white %d, neutral %s' % (int(m['iso']), m['exp_ns'] / 1e6,
                            CFA_NAMES.get(int(m.get('cfa', 0))), m['black'], int(m['white']), ['%.3f' % x for x in m['neutral']]))
                 cfa = int(m.get('cfa', 0))

@@ -28,7 +28,21 @@ import java.util.Locale
 import kotlin.math.roundToLong
 
 /** satu foto yang menunggu diproses (merge + JPEG) di background */
-private class CamJob(val dir: File, val stamp: String, val params: String, val presetIdx: Int, val scale: Double, val keepDng: Boolean, val toStudio: Boolean)
+private class CamJob(val dir: File, val stamp: String, val params: String, val presetIdx: Int, val scale: Double, val keepDng: Boolean, val toStudio: Boolean) {
+    /** job.json di folder burst: antrean bisa dipulihkan setelah aplikasi tertutup; attempts mencegah ulang tanpa henti bila proses membuat aplikasi mati */
+    fun save(attempts: Int) = File(dir, "job.json").writeText(JSONObject().apply {
+        put("stamp", stamp); put("params", params); put("preset", presetIdx); put("scale", scale)
+        put("keepDng", keepDng); put("toStudio", toStudio); put("attempts", attempts)
+    }.toString())
+
+    companion object {
+        fun load(dir: File): Pair<CamJob, Int>? = runCatching {
+            val o = JSONObject(File(dir, "job.json").readText())
+            CamJob(dir, o.getString("stamp"), o.getString("params"), o.optInt("preset"), o.optDouble("scale", 0.5),
+                o.optBoolean("keepDng"), false) to o.optInt("attempts")
+        }.getOrNull()
+    }
+}
 
 /** state + logika kamera. Python dipanggil lewat dispatcher yang sama dengan Studio (satu per satu). */
 class CamCtl(private val vm: MainVm, private val app: Application) {
@@ -60,6 +74,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     @Volatile var deviceDeg = 0                            // orientasi HP (OrientationEventListener)
 
     init {
+        recover()
         vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
         vm.viewModelScope.launch {                         // info eksposur viewfinder
             while (isActive) {
@@ -70,6 +85,43 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
                 }
                 delay(500)
             }
+        }
+    }
+
+    /** saat aplikasi dibuka: burst yang belum selesai diproses ulang (maks. 2 kali percobaan), sisa lainnya dihapus */
+    private fun recover() {
+        val root = File(app.filesDir, "camera")
+        File(root, "last.dng").takeIf { it.exists() }?.let { lastDng = it }
+        (root.listFiles() ?: emptyArray()).filter { it.isDirectory }.forEach { d ->
+            val j = if (d.name.startsWith("burst_")) CamJob.load(d) else null
+            if (j != null && j.second < 2) { queue += 1; jobs.trySend(j.first); log("dipulihkan dari sesi sebelumnya: ${d.name} (percobaan ${j.second + 1})") }
+            else { log("dihapus sisa: ${d.name} (${mb(sizeOf(d))} MB)"); d.deleteRecursively() }
+        }
+        (app.cacheDir.listFiles() ?: emptyArray()).filter { it.name.startsWith("diag_RAW") || it.name.startsWith("mm_") || it.name.startsWith("tmp") }
+            .forEach { it.deleteRecursively() }
+    }
+
+    private fun sizeOf(f: File): Long = if (f.isDirectory) (f.listFiles() ?: emptyArray()).sumOf { sizeOf(it) } else f.length()
+    private fun mb(b: Long) = b / 1_000_000
+
+    /** ukuran data sementara (folder kamera + cache) */
+    fun tempMb(): Long = mb(sizeOf(File(app.filesDir, "camera")) + sizeOf(app.cacheDir))
+
+    /** hapus semua data sementara bila antrean kosong (foto yang sudah jadi di Galeri tidak tersentuh) */
+    fun cleanTemp() {
+        if (queue > 0 || capturing) { status = "Antrean belum kosong"; return }
+        val before = tempMb()
+        (File(app.filesDir, "camera").listFiles() ?: emptyArray()).filter { it.name != "last.dng" }.forEach { it.deleteRecursively() }
+        (app.cacheDir.listFiles() ?: emptyArray()).forEach { it.deleteRecursively() }
+        status = "Dibersihkan: ${before - tempMb()} MB"; log(status)
+    }
+
+    fun exportLog() {
+        vm.viewModelScope.launch {
+            val r = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { val f = File(app.cacheDir, "camera_log_${stampNow()}.txt"); logFile.copyTo(f, true); val p = vm.export(f, f.name, "text/plain"); f.delete(); p }
+            }
+            status = r.fold({ "Log disimpan: $it" }, { "Gagal menyimpan log: ${it.message}" })
         }
     }
 
@@ -147,7 +199,11 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
                 .onFailure { log("burst GAGAL: $it") }.getOrDefault(0)
             if (mode == 1) engine.startPreview(proShot())
             capturing = false
-            if (n >= 2) { queue += 1; jobs.trySend(CamJob(dir, stamp, params, pIdx, if (half) 0.5 else 1.0, keepDng, toStudio)); status = "Diproses di background…" }
+            if (n >= 2) {
+                val job = CamJob(dir, stamp, params, pIdx, if (half) 0.5 else 1.0, keepDng, toStudio)
+                runCatching { job.save(0) }
+                queue += 1; jobs.trySend(job); status = "Diproses di background… (ketuk angka di thumbnail = lihat proses)"
+            }
             else { dir.deleteRecursively(); status = "Burst gagal ($n frame), lihat log" }
         }
     }
@@ -156,17 +212,24 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val lf = File(app.cacheDir, "cam_progress.txt").apply { writeText("") }
         val dng = File(j.dir, "HDR_${j.stamp}.dng"); val jpg = File(j.dir, "HDR_${j.stamp}.jpg")
         val t0 = System.currentTimeMillis()
-        val poller = vm.viewModelScope.launch {
-            while (isActive) { runCatching { lf.readLines().lastOrNull() }.getOrNull()?.let { status = "Proses: " + it.take(70) }; delay(700) }
+        val att = CamJob.load(j.dir)?.second ?: 0
+        runCatching { j.save(att + 1) }
+        log("PROSES ${j.dir.name} mulai (skala ${j.scale}, percobaan ${att + 1})")
+        var seen = 0
+        fun pump() {                                                         // baris log Python langsung masuk log kamera
+            val ls = runCatching { lf.readLines() }.getOrDefault(emptyList())
+            for (k in seen until ls.size) log("  py: " + ls[k])
+            if (ls.size > seen) status = "Proses (${(System.currentTimeMillis() - t0) / 1000} s): " + ls.last().trim().take(60)
+            seen = maxOf(seen, ls.size)
         }
+        val poller = vm.viewModelScope.launch { while (isActive) { pump(); delay(700) } }
         val r = withContext(vm.pyDispatcher) {
             runCatching {
                 Python.getInstance().getModule("pipeline").callAttr("cam_process", j.dir.absolutePath, dng.absolutePath, jpg.absolutePath,
                     j.params, j.scale, lf.absolutePath).toString()
             }.getOrElse { "ERROR $it" }
         }
-        poller.cancel()
-        runCatching { lf.readLines().forEach { log("  py: $it") } }
+        poller.cancel(); pump()
         if (r != "OK" || !jpg.exists()) { status = "Proses GAGAL (lihat log)"; log("proses gagal: $r"); j.dir.deleteRecursively(); return }
         val saved = withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
