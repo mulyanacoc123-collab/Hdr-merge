@@ -1,5 +1,5 @@
 """
-hdr_render.py v3 -- HDR linear DNG -> JPEG, "studio" session (preview / 100% window / save share the same look "globals").
+hdr_render.py v3 (v13: dehaze/clarity/tekstur dilindungi di area gelap, slider prot/prot_th) -- HDR linear DNG -> JPEG, "studio" session (preview / 100% window / save share the same look "globals").
 
 v3: (1) warna di luar gamut sRGB TIDAK lagi dipotong per kanal (itu penyebab bunga rata/kasar); chroma diturunkan pada hue dan terang yang sama
     (gamut mapping di Lab), (2) color mixer 8 warna (hue / saturasi / luminance), (3) gradasi hue-vs-terang, kedalaman, tekstur, dehaze,
@@ -21,7 +21,8 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
-                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0)
+                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
+                prot=0.85, prot_th=0.3)
 for _b in BANDS:
     for _c in 'hslg':
         DEFAULTS['mx_%s_%s' % (_b, _c)] = 0.0
@@ -203,13 +204,21 @@ def finish(e, p, G, H=None, sharpen=False):
     if 'bp' not in G: G['bp'] = float(np.percentile(Y[::4, ::4], 0.3)) * 0.9
     bp = G['bp'] + 0.10 * p['blackpt']; Y = np.clip((Y - bp) / (1 - bp), 0, 1)                             # de-fog: black point
     H = H or max(Y.shape)
+    w = 1.0
+    if p['prot'] > 0 and (p['dehaze'] > 0.001 or p['clarity'] != 0 or p['texture'] != 0):
+        # v13: perlindungan area gelap. Terang lokal diukur pada gambar kecil (skala relatif ukuran gambar penuh -> preview, 100% dan simpan sama),
+        # lalu efek dehaze / clarity / tekstur diredam di wilayah gelap (di sana efek itu hanya menghitamkan dan menguatkan noise)
+        s = max(1, int(H / 300)); sm = cv2.resize(Y, None, fx=1.0 / s, fy=1.0 / s, interpolation=cv2.INTER_AREA)
+        lloc = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 2.0), (Y.shape[1], Y.shape[0]), interpolation=cv2.INTER_LINEAR)
+        th = max(p['prot_th'], 0.02)
+        w = 1 - min(p['prot'], 1.0) * (1 - sstep((lloc - 0.2 * th) / th))
     if p['dehaze'] > 0.001:                                                                                 # dehaze: kurangi "kabut" lokal (nilai terendah per wilayah)
         s = max(1, int(H / 300)); sm = cv2.resize(Y, None, fx=1.0 / s, fy=1.0 / s, interpolation=cv2.INTER_AREA)
         mn = cv2.GaussianBlur(cv2.erode(sm, np.ones((9, 9), np.uint8)), (0, 0), 6.0)
         mn = cv2.resize(mn, (Y.shape[1], Y.shape[0]), interpolation=cv2.INTER_LINEAR); d = 0.45 * p['dehaze']
-        Y = np.clip((Y - d * mn) / np.maximum(1 - d * mn, 0.2), 0, 1)
+        Y = Y + w * (np.clip((Y - d * mn) / np.maximum(1 - d * mn, 0.2), 0, 1) - Y)
     for r, g in ((int(0.012 * H), 0.8 * p['clarity']), (int(0.05 * H), 1.0 * p['clarity']), (max(2, int(0.0035 * H)), 0.9 * p['texture'])):   # clarity (2 skala) + tekstur (halus)
-        if g != 0: Y = np.clip(Y + g * (Y - guided(Y, Y, max(r, 2), 0.03 ** 2 if r > 0.004 * H else 0.02 ** 2)), 0, 1)
+        if g != 0: Y = np.clip(Y + g * w * (Y - guided(Y, Y, max(r, 2), 0.03 ** 2 if r > 0.004 * H else 0.02 ** 2)), 0, 1)
     cr, cb = ycc[..., 1] - 0.5, ycc[..., 2] - 0.5
     sat = 1.06 * p['sat'] * (1 + 0.15 * p['dehaze'])
     if p['vibrance'] > 0: sat = sat * (1 + p['vibrance'] * (1 - np.clip(np.hypot(cr, cb) / 0.15, 0, 1)))   # vibrance: mostly the dull colours

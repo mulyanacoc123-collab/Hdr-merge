@@ -65,6 +65,8 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("depth", "Kedalaman (area gelap lebih dalam dan pekat)", 0f, 2.5f, 0f),
         Spec("dehaze", "Dehaze (kurangi kabut)", 0f, 2.5f, 0f),
         Spec("clarity", "Clarity (ketegasan tepi)", 0f, 3f, 0.5f),
+        Spec("prot", "Lindungi area gelap dari dehaze/clarity/tekstur (0 = mati)", 0f, 1f, 0.85f),
+        Spec("prot_th", "Batas area gelap yang dilindungi (kanan = lebih banyak)", 0.05f, 0.7f, 0.3f),
         Spec("texture", "Tekstur (detail halus)", -1.5f, 2.5f, 0f),
         Spec("sharp", "Ketajaman", 0f, 3f, 1f),
         Spec("denoise", "Denoise terang", 0f, 3f, 1f),
