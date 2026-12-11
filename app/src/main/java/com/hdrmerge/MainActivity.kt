@@ -99,7 +99,8 @@ fun HdrApp(vm: MainVm = viewModel()) {
 
     MaterialTheme(colorScheme = darkColorScheme()) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize()) {
+            if (vm.cameraOn) CameraScreen(vm)
+            else Column(Modifier.fillMaxSize()) {
                 // preview tetap di atas (tidak ikut tergulung) saat studio aktif
                 if (vm.studioOn) StudioPreview(vm)
                 Column(
@@ -107,6 +108,9 @@ fun HdrApp(vm: MainVm = viewModel()) {
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text("HDR Merge", style = MaterialTheme.typography.headlineMedium)
+                    Button(vm::openCamera, enabled = !vm.running && !vm.saving, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (vm.cam.queue > 0) "📷  Kamera (${vm.cam.queue} foto diproses)" else "📷  Kamera")
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(vm.mode == 0, { vm.mode = 0 }, { Text("Merge frame") }, enabled = !vm.running)
                         FilterChip(vm.mode == 1, { vm.mode = 1 }, { Text("Studio DNG → JPEG") }, enabled = !vm.running)

@@ -129,7 +129,7 @@ fun presetFromJson(text: String, fallbackName: String): Preset? = runCatching {
 
 /** UI state + jobs: (0) merge frames -> HDR DNG, (1) pick an existing merged DNG; both can open the JPEG studio (live preview). */
 class MainVm(private val app: Application) : AndroidViewModel(app) {
-    private val pyDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()   // Python calls run one at a time
+    internal val pyDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()   // Python calls run one at a time
 
     var mode by mutableIntStateOf(0)
     var frames by mutableStateOf<List<Picked>>(emptyList())
@@ -162,8 +162,41 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     fun presetVals(i: Int): Map<String, Float> = DEFAULT_VALS + (allPresets.getOrNull(i)?.values ?: emptyMap())
 
+    // kamera (v15)
+    var cameraOn by mutableStateOf(false)
+    val cam = CamCtl(this, app)
+
+    fun openCamera() {
+        if (running || saving) return
+        studioOn = false; preview = null; defaultPreview = null; crop = null; cropAt = null
+        cam.presetIdx = preset.coerceIn(0, allPresets.size - 1)
+        cameraOn = true
+    }
+
+    /** foto dari kamera -> Studio (resolusi penuh); preset = preset yang dipakai saat memotret */
+    fun openStudioFromFile(f: File, presetIdx: Int) {
+        cameraOn = false; mode = 1; running = true; saved = emptyList(); studioOn = false; log = ""
+        preview = null; defaultPreview = null; crop = null; cropAt = null; showDefault = false; saveCount = 0
+        stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val lf = logFile().apply { writeText("") }
+        viewModelScope.launch {
+            val r = withContext(pyDispatcher) {
+                runCatching { Python.getInstance().getModule("pipeline").callAttr("studio_open", f.absolutePath, lf.absolutePath).toString() }.getOrElse { "ERROR $it" }
+            }
+            log = runCatching { lf.readText() }.getOrDefault("")
+            running = false
+            if (r == "OK") {
+                single = Picked(Uri.fromFile(f), "foto kamera terakhir")
+                preset = presetIdx.coerceIn(0, allPresets.size - 1); vals = presetVals(preset)
+                studioOn = true; refreshDefault(); requestPreview(0)
+            } else log += "\nGALAT: Studio gagal membuka foto kamera"
+        }
+    }
+
+    override fun onCleared() { cam.release(); super.onCleared() }
+
     val canStart: Boolean
-        get() = !running && !saving && if (mode == 0) frames.size >= 2 && (saveDng || saveJpg) else single != null
+        get() = !running && !saving && cam.queue == 0 && !cameraOn && if (mode == 0) frames.size >= 2 && (saveDng || saveJpg) else single != null
 
     private fun nameOf(uri: Uri): String =
         app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -398,7 +431,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** JPEG -> Pictures/HdrMerge (muncul di Galeri); DNG -> Download/HdrMerge. MediaStore, tanpa izin penyimpanan */
-    private fun export(src: File, name: String, mime: String): String {
+    internal fun export(src: File, name: String, mime: String): String {
         val cr = app.contentResolver
         val img = mime.startsWith("image/jpeg")
         val rel = (if (img) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS) + "/HdrMerge"

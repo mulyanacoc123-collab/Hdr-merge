@@ -1,0 +1,357 @@
+package com.hdrmerge
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Size
+import android.view.Surface
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.pow
+import kotlin.math.roundToInt
+
+/** satu kemungkinan keluaran RAW (format + ukuran) */
+data class RawOpt(val format: Int, val size: Size) {
+    val label get() = "${fmtName(format)} ${size.width}x${size.height}"
+}
+
+data class LensInfo(
+    val id: String, val label: String, val raw: Boolean, val manual: Boolean,
+    val isoMin: Int, val isoMax: Int, val expMin: Long, val expMax: Long,
+    val rawOpts: List<RawOpt>, val sensorDeg: Int, val af: Boolean,
+)
+
+/** satu frame burst: waktu rana (ns), ISO, EV target relatif frame dasar */
+data class Shot(val expNs: Long, val iso: Int, val ev: Float)
+
+fun fmtName(f: Int) = when (f) {
+    ImageFormat.RAW_SENSOR -> "RAW_SENSOR"; ImageFormat.RAW10 -> "RAW10"; ImageFormat.RAW12 -> "RAW12"
+    ImageFormat.YUV_420_888 -> "YUV"; else -> "fmt$f"
+}
+
+/** Camera2 tanpa UI. Semua callback kamera di thread "cam", penulisan frame di thread "io". */
+class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
+    private val mgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val camThread = HandlerThread("cam").apply { start() }
+    private val ioThread = HandlerThread("io").apply { start() }
+    private val handler = Handler(camThread.looper)
+    private val io = Handler(ioThread.looper)
+
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var rawReader: ImageReader? = null
+    private var yuvReader: ImageReader? = null
+    private var yuvInSession = false
+    private var previewSurface: Surface? = null
+    private var chars: CameraCharacteristics? = null
+    private var opt: RawOpt? = null
+    var lens: LensInfo? = null; private set
+
+    @Volatile var lastResult: TotalCaptureResult? = null; private set
+    @Volatile var hist = IntArray(256); private set          // histogram luma viewfinder (YUV kecil) untuk rencana bracket
+
+    // ---------------------------------------------------------------- daftar lensa
+    fun lenses(): List<LensInfo> = mgr.cameraIdList.mapNotNull { id ->
+        runCatching {
+            val c = mgr.getCameraCharacteristics(id)
+            if (c.get(CameraCharacteristics.LENS_FACING) != CameraMetadata.LENS_FACING_BACK) return@runCatching null
+            val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+            val opts = listOf(ImageFormat.RAW10, ImageFormat.RAW_SENSOR, ImageFormat.RAW12).flatMap { f ->
+                (runCatching { map.getOutputSizes(f) }.getOrNull() ?: emptyArray()).sortedByDescending { it.width * it.height }.map { RawOpt(f, it) }
+            }
+            val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+            val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val eq = if (phys != null && f > 0) (f * 43.27f / hypot(phys.width, phys.height)).roundToInt() else 0
+            val iso = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val exp = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            LensInfo(
+                id, if (eq > 0) "${eq}mm" else "Kamera $id",
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps && opts.isNotEmpty(),
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps,
+                iso?.lower ?: 100, iso?.upper ?: 1600, exp?.lower ?: 100_000L, exp?.upper ?: 500_000_000L,
+                opts, c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes,
+            )
+        }.onFailure { log("lensa $id: ${it.message}") }.getOrNull()
+    }
+
+    // ---------------------------------------------------------------- buka / tutup
+    @SuppressLint("MissingPermission")
+    suspend fun open(l: LensInfo, o: RawOpt, tex: SurfaceTexture) {
+        close()
+        val c = mgr.getCameraCharacteristics(l.id); chars = c; lens = l; opt = o
+        val dev = suspendCancellableCoroutine<CameraDevice> { cont ->
+            mgr.openCamera(l.id, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) { if (cont.isActive) cont.resume(d) else d.close() }
+                override fun onDisconnected(d: CameraDevice) { d.close(); log("kamera terputus"); if (cont.isActive) cont.resumeWithException(RuntimeException("kamera terputus")) }
+                override fun onError(d: CameraDevice, e: Int) { d.close(); log("kamera galat $e"); if (cont.isActive) cont.resumeWithException(RuntimeException("openCamera galat $e")) }
+            }, handler)
+        }
+        device = dev
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+        val ar = o.size.width.toFloat() / o.size.height
+        val pv = map.getOutputSizes(SurfaceTexture::class.java)
+            .filter { abs(it.width.toFloat() / it.height - ar) < 0.02f && it.width <= 1920 && it.height <= 1440 }
+            .maxByOrNull { it.width * it.height } ?: Size(1440, 1080)
+        tex.setDefaultBufferSize(pv.width, pv.height)
+        val ps = Surface(tex); previewSurface = ps
+        val rr = ImageReader.newInstance(o.size.width, o.size.height, o.format, 8); rawReader = rr
+        val ys = map.getOutputSizes(ImageFormat.YUV_420_888)
+            .filter { abs(it.width.toFloat() / it.height - ar) < 0.02f && it.width >= 320 }.minByOrNull { it.width * it.height }
+        val yr = ImageReader.newInstance(ys?.width ?: 640, ys?.height ?: 480, ImageFormat.YUV_420_888, 2); yuvReader = yr
+        var n = 0
+        yr.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                if (n++ % 4 == 0) {
+                    val p = img.planes[0]; val b = p.buffer; val h = IntArray(256)
+                    for (y in 0 until img.height step 4) for (x in 0 until img.width step 4) h[b.get(y * p.rowStride + x * p.pixelStride).toInt() and 255]++
+                    hist = h
+                }
+            } finally { img.close() }
+        }, io)
+        session = try { yuvInSession = true; makeSession(listOf(ps, yr.surface, rr.surface)) }
+        catch (e: Exception) { log("sesi preview+YUV+RAW gagal (${e.message}); coba tanpa YUV"); yuvInSession = false; makeSession(listOf(ps, rr.surface)) }
+        log("lensa ${l.label} (id ${l.id}) terbuka: ${o.label}, preview ${pv.width}x${pv.height}, analisis ${if (yuvInSession) "${yr.width}x${yr.height}" else "mati"}, manual ${l.manual}")
+    }
+
+    private suspend fun makeSession(s: List<Surface>): CameraCaptureSession = suspendCancellableCoroutine { cont ->
+        @Suppress("DEPRECATION")
+        device!!.createCaptureSession(s, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(cs: CameraCaptureSession) { if (cont.isActive) cont.resume(cs) }
+            override fun onConfigureFailed(cs: CameraCaptureSession) { if (cont.isActive) cont.resumeWithException(RuntimeException("konfigurasi sesi gagal")) }
+        }, handler)
+    }
+
+    fun close() {
+        runCatching { session?.close() }; runCatching { device?.close() }
+        runCatching { rawReader?.close() }; runCatching { yuvReader?.close() }; runCatching { previewSurface?.release() }
+        session = null; device = null; rawReader = null; yuvReader = null; previewSurface = null; lastResult = null
+    }
+
+    fun release() { close(); camThread.quitSafely(); ioThread.quitSafely() }
+
+    // ---------------------------------------------------------------- preview
+    /** manual != null (mode Pro): viewfinder memakai ISO/rana manual (rana dibatasi 1/15 s, sisanya lewat ISO, agar tetap lancar) */
+    fun startPreview(manual: Shot?) {
+        val d = device ?: return; val s = session ?: return; val l = lens ?: return
+        val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+        previewSurface?.let { b.addTarget(it) }
+        if (yuvInSession) yuvReader?.let { b.addTarget(it.surface) }
+        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        if (l.af) b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        if (manual != null && l.manual) {
+            val t = minOf(manual.expNs, 66_000_000L); val iso = (manual.iso * manual.expNs.toDouble() / t).roundToInt().coerceIn(l.isoMin, l.isoMax)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, t); b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+        } else b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        runCatching {
+            s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, r: TotalCaptureResult) { lastResult = r }
+            }, handler)
+        }.onFailure { log("preview gagal: ${it.message}") }
+    }
+
+    /** eksposur viewfinder saat ini (AE) sebagai frame dasar */
+    fun meterShot(): Shot {
+        val r = lastResult
+        return Shot(r?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_000_000L, r?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400, 0f)
+    }
+
+    // ---------------------------------------------------------------- burst
+    /** menangkap semua `shots` berurutan sebagai RAW; tiap frame -> f_<ts>.raw + f_<ts>.json (metadata lengkap) di `dir` */
+    suspend fun burst(shots: List<Shot>, dir: File, orient: Int): Int {
+        val s = session ?: error("kamera belum siap"); val d = device!!; val rr = rawReader!!; val l = lens!!; val o = opt!!
+        dir.mkdirs()
+        val n = shots.size
+        val files = ConcurrentHashMap<Long, IntArray>()                     // ts -> [rowStride, pixelStride, w, h, bytes]
+        val results = ConcurrentHashMap<Long, TotalCaptureResult>()
+        var failed = 0
+        val done = CompletableDeferred<Unit>()
+        fun check() { if (files.size + failed >= n && results.size + failed >= n) done.complete(Unit) }
+        rr.setOnImageAvailableListener({ r ->
+            val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            try {
+                val p = img.planes[0]; val b = p.buffer; b.rewind(); val bytes = b.remaining()
+                FileOutputStream(File(dir, "f_${img.timestamp}.raw")).channel.use { ch -> while (b.hasRemaining()) ch.write(b) }
+                files[img.timestamp] = intArrayOf(p.rowStride, p.pixelStride, img.width, img.height, bytes)
+            } catch (e: Exception) { log("tulis frame gagal: $e") } finally { img.close() }
+            check()
+        }, io)
+        val minFd = runCatching { chars!!.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputMinFrameDuration(o.format, o.size) }.getOrDefault(0L)
+        val focus = lastResult?.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        val reqs = shots.map { sh ->
+            d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(rr.surface); previewSurface?.let { addTarget(it) }
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                if (l.manual) {
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, sh.expNs); set(CaptureRequest.SENSOR_SENSITIVITY, sh.iso)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(sh.expNs, minFd))
+                }
+                if (l.af && focus != null) {                                  // fokus dikunci: semua frame sama tajam di bidang yang sama
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+                }
+            }.build()
+        }
+        val t0 = System.currentTimeMillis()
+        s.captureBurst(reqs, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, r: TotalCaptureResult) {
+                r.get(CaptureResult.SENSOR_TIMESTAMP)?.let { results[it] = r }; check()
+            }
+            override fun onCaptureFailed(cs: CameraCaptureSession, rq: CaptureRequest, f: CaptureFailure) {
+                failed++; log("frame gagal: alasan ${f.reason}"); check()
+            }
+        }, handler)
+        val budget = 6000L + shots.sumOf { it.expNs } / 1_000_000L * 3
+        try { withTimeout(budget) { done.await() } }
+        catch (e: Exception) { log("burst timeout ${budget} ms: frame ${files.size}/$n, hasil ${results.size}/$n") }
+        finally { rr.setOnImageAvailableListener(null, null) }
+        val ms = System.currentTimeMillis() - t0
+        val c = chars!!; var ok = 0
+        files.keys.sorted().forEachIndexed { i, ts ->
+            val info = files[ts]!!; val r = results[ts]
+            if (r == null) { log("frame ts $ts tanpa metadata: dibuang"); File(dir, "f_$ts.raw").delete(); return@forEachIndexed }
+            File(dir, "f_$ts.json").writeText(meta(c, r, info, o.format, orient, i, shots.getOrNull(i)?.ev ?: 0f).toString(1)); ok++
+        }
+        log("burst: $ok/$n frame dalam $ms ms (${o.label}, buffer ${files.values.firstOrNull()?.get(4) ?: 0} byte, rowStride ${files.values.firstOrNull()?.get(0) ?: 0})")
+        return ok
+    }
+
+    private fun meta(c: CameraCharacteristics, r: TotalCaptureResult, info: IntArray, fmt: Int, orient: Int, idx: Int, ev: Float): JSONObject {
+        val black: List<Double> = r.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.map { it.toDouble() }
+            ?: c.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { p ->
+                listOf(p.getOffsetForIndex(0, 0), p.getOffsetForIndex(1, 0), p.getOffsetForIndex(0, 1), p.getOffsetForIndex(1, 1)).map { it.toDouble() }
+            } ?: List(4) { 64.0 }
+        val white = r.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL) ?: c.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+            ?: if (fmt == ImageFormat.RAW12) 4095 else 1023
+        val neutral: List<Double> = r.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map { it.toDouble() }
+            ?: r.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { g -> val gg = (g.greenEven + g.greenOdd) / 2.0; listOf(gg / g.red, 1.0, gg / g.blue) }
+            ?: listOf(0.5, 1.0, 0.7)
+        val il1 = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 21
+        val il2 = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 0
+        val t1 = c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1); val t2 = c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+        val useT2 = il2 == 21 && t2 != null && il1 != 21                       // pilih matriks D65 bila ada
+        val tr = if (useT2) t2 else t1
+        val cm: List<Double> = tr?.let { m -> (0 until 9).map { k -> m.getElement(k % 3, k / 3).toDouble() } }
+            ?: listOf(3.2404542, -1.5371385, -0.4985314, -0.969266, 1.8760108, 0.041556, 0.0556434, -0.2040259, 1.0572252)
+        return JSONObject().apply {
+            put("format", fmtName(fmt)); put("w", info[2]); put("h", info[3]); put("rowStride", info[0]); put("pixelStride", info[1]); put("bytes", info[4])
+            put("cfa", c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0)
+            put("black", JSONArray(black)); put("white", white); put("neutral", JSONArray(neutral))
+            put("cm", JSONArray(cm)); put("illum", if (useT2) il2 else il1)
+            put("iso", r.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0); put("exp_ns", r.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
+            put("frame_ns", r.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L); put("ev", ev.toDouble()); put("idx", idx)
+            put("focus", (r.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f).toDouble())
+            put("aperture", (r.get(CaptureResult.LENS_APERTURE) ?: 0f).toDouble())
+            put("orient", orient); put("make", Build.MANUFACTURER); put("model", Build.MODEL); put("camera", lens?.id ?: "")
+            put("ts", r.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L)
+        }
+    }
+
+    // ---------------------------------------------------------------- diagnostik RAW
+    /** semua karakteristik lensa sebagai teks (untuk laporan diagnostik) */
+    @Suppress("UNCHECKED_CAST")
+    fun dumpChars(id: String): String {
+        val c = mgr.getCameraCharacteristics(id); val sb = StringBuilder()
+        sb.append("perangkat: ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\nkamera $id\n")
+        if (Build.VERSION.SDK_INT >= 28) sb.append("kamera fisik: ${c.physicalCameraIds}\n")
+        for (k in c.keys) sb.append(k.name).append(" = ").append(valStr(c.get(k as CameraCharacteristics.Key<Any>))).append('\n')
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        if (map != null) for (f in listOf(ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12, ImageFormat.YUV_420_888)) {
+            val sizes = runCatching { map.getOutputSizes(f) }.getOrNull() ?: continue
+            for (s in sizes) sb.append("${fmtName(f)} ${s.width}x${s.height}: minFrame ${map.getOutputMinFrameDuration(f, s) / 1e6} ms, stall ${map.getOutputStallDuration(f, s) / 1e6} ms\n")
+        }
+        return sb.toString()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun dumpResult(r: TotalCaptureResult?): String {
+        if (r == null) return "(tidak ada hasil)"
+        val sb = StringBuilder()
+        for (k in r.keys) sb.append(k.name).append(" = ").append(valStr(r.get(k as CaptureResult.Key<Any>))).append('\n')
+        return sb.toString()
+    }
+
+    private fun valStr(v: Any?): String = when (v) {
+        null -> "null"; is IntArray -> v.contentToString(); is FloatArray -> v.contentToString(); is LongArray -> v.contentToString()
+        is BooleanArray -> v.contentToString(); is ByteArray -> v.contentToString(); is DoubleArray -> v.contentToString()
+        is Array<*> -> v.joinToString(prefix = "[", postfix = "]") { valStr(it) }
+        else -> v.toString()
+    }
+
+    /** satu frame untuk SETIAP format/ukuran RAW lensa ini: <dir>/<FORMAT>_<WxH>/f_*.raw|json + hasil.txt */
+    suspend fun diag(l: LensInfo, tex: SurfaceTexture, dir: File, orient: Int) {
+        File(dir, "characteristics.txt").writeText(dumpChars(l.id))
+        for (o in l.rawOpts) {
+            val sub = File(dir, "${fmtName(o.format)}_${o.size.width}x${o.size.height}").apply { mkdirs() }
+            try {
+                open(l, o, tex); startPreview(null); delay(1800)              // AE menyesuaikan
+                val sh = meterShot(); log("diag ${o.label}: ISO ${sh.iso}, ${sh.expNs / 1e6} ms")
+                burst(listOf(sh), sub, orient)
+                File(sub, "hasil.txt").writeText(dumpResult(lastResult))
+            } catch (e: Exception) {
+                log("diag ${o.label} GAGAL: $e"); File(sub, "gagal.txt").writeText(e.toString())
+            }
+        }
+    }
+}
+
+/** rencana bracket otomatis dari histogram viewfinder: 3-7 frame, langkah 2 EV, frame terpanjang diulang bila bayangan banyak */
+fun planAuto(base: Shot, hist: IntArray, l: LensInfo, handheldMaxNs: Long = 66_000_000L): Pair<List<Shot>, String> {
+    val tot = hist.sum().coerceAtLeast(1).toFloat()
+    val hi = (250..255).sumOf { hist[it] } / tot
+    val lo = (0..16).sumOf { hist[it] } / tot
+    val evs = mutableListOf(-2f, 0f, 2f)
+    if (hi > 0.03f) evs.add(0, -4f)
+    if (lo > 0.20f) evs.add(4f)
+    if (lo > 0.05f) evs.add(evs.last())
+    if (lo > 0.35f && evs.size < 7) evs.add(evs.last())
+    val shots = evs.map { shotFor(base, it, l, handheldMaxNs) }
+    val txt = "sorotan clip %.1f%%, bayangan gelap %.1f%% -> %d frame: %s".format(100 * hi, 100 * lo, shots.size,
+        shots.joinToString { "%+.0f EV (ISO %d %s)".format(it.ev, it.iso, expStr(it.expNs)) })
+    return shots to txt
+}
+
+/** Pro: n frame berjarak `step` EV di sekitar eksposur manual (step 0 = eksposur sama, rata-rata noise) */
+fun planPro(base: Shot, n: Int, step: Float, l: LensInfo): Pair<List<Shot>, String> {
+    val shots = (0 until n).map { i -> shotFor(base, (i - (n - 1) / 2f) * step, l, Long.MAX_VALUE) }
+    return shots to "Pro: %d frame: %s".format(n, shots.joinToString { "ISO %d %s".format(it.iso, expStr(it.expNs)) })
+}
+
+fun shotFor(base: Shot, ev: Float, l: LensInfo, maxNs: Long): Shot {
+    var t = base.expNs * 2.0.pow(ev.toDouble()); var iso = base.iso.toDouble()
+    val tMax = minOf(maxNs, l.expMax).toDouble()
+    if (t > tMax) { iso *= t / tMax; t = tMax }
+    if (t < l.expMin) { iso *= t / l.expMin; t = l.expMin.toDouble() }
+    return Shot(t.toLong(), iso.roundToInt().coerceIn(l.isoMin, l.isoMax), ev)
+}
+
+fun expStr(ns: Long): String = if (ns >= 250_000_000L) "%.1f s".format(ns / 1e9) else "1/%d s".format((1e9 / ns).roundToInt())

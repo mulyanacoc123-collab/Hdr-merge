@@ -301,8 +301,9 @@ def write_jpg(e, out, q=92, dither=False):
 
 
 # ------------------------------------------------------------------ session API
-def open_dng(path):
+def open_dng(path, scale=1.0):
     cam, neutral, cm = read_dng(path)
+    if scale < 0.999: cam = cv2.resize(cam, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)       # kamera: "hasil cepat" setengah resolusi
     sc = PROXY / max(cam.shape[:2])
     _GC.clear(); _S.clear(); _S.update(cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
     P('studio: %dx%d px loaded, preview %dx%d' % (cam.shape[1], cam.shape[0], _S['proxy'].shape[1], _S['proxy'].shape[0]))
@@ -311,6 +312,11 @@ def open_dng(path):
 
 
 _GC = {}
+
+
+def close():
+    """lepaskan sesi (memori) setelah kamera selesai memproses satu foto"""
+    _GC.clear(); _S.clear()
 
 
 def _globals(p):
