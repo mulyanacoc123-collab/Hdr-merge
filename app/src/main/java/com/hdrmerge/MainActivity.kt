@@ -1,10 +1,13 @@
 package com.hdrmerge
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -20,18 +23,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,16 +53,36 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 
 class MainActivity : ComponentActivity() {
+    private val vm: MainVm by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)   // long jobs: keep the screen (and the process) alive
-        setContent { HdrApp() }
+        setContent { HdrApp(vm) }
+        if (savedInstanceState == null) handlePresetIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handlePresetIntent(intent)
+    }
+
+    /** "Buka dengan" (VIEW) atau "Bagikan ke" (SEND) sebuah berkas .hdrpreset / .json -> impor preset */
+    private fun handlePresetIntent(i: Intent?) {
+        val uri: Uri? = when (i?.action) {
+            Intent.ACTION_VIEW -> i.data
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
+            else -> null
+        }
+        if (uri != null) vm.importPreset(uri)
     }
 }
 
@@ -67,6 +93,9 @@ fun HdrApp(vm: MainVm = viewModel()) {
     // Galeri: aplikasi galeri / pemilih foto sistem (DNG bertipe image/*)
     val pickFramesGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { vm.onFramesPicked(it) }
     val pickOneGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { vm.onSinglePicked(it) }
+    val pickPreset = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.importPreset(u) }
+    val note = vm.notice
+    LaunchedEffect(note) { if (note != null) { delay(5000); if (vm.notice == note) vm.notice = null } }
 
     MaterialTheme(colorScheme = darkColorScheme()) {
         Surface(Modifier.fillMaxSize()) {
@@ -125,7 +154,8 @@ fun HdrApp(vm: MainVm = viewModel()) {
                             modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
                         )
                     }
-                    if (vm.studioOn) StudioControls(vm)
+                    note?.let { Text("ℹ $it", color = MaterialTheme.colorScheme.primary) }
+                    if (vm.studioOn) StudioControls(vm) { pickPreset.launch(arrayOf("*/*")) }
                     vm.saved.forEach { Text("✔ Tersimpan: $it") }
                 }
             }
@@ -178,12 +208,36 @@ private fun StudioPreview(vm: MainVm) {
 }
 
 @Composable
-private fun StudioControls(vm: MainVm) {
+private fun StudioControls(vm: MainVm, onImport: () -> Unit) {
     Text("Studio JPEG", style = MaterialTheme.typography.titleLarge)
 
-    Text("Preset awal", style = MaterialTheme.typography.titleSmall)
+    Text("Preset (★ = buatan sendiri)", style = MaterialTheme.typography.titleSmall)
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        PRESETS.forEachIndexed { i, p -> FilterChip(vm.preset == i, { vm.applyPreset(i) }, { Text(p.name) }) }
+        vm.allPresets.forEachIndexed { i, p -> FilterChip(vm.preset == i, { vm.applyPreset(i) }, { Text(if (p.user) "★ ${p.name}" else p.name) }) }
+    }
+    var ask by remember { mutableStateOf(false) }
+    val cur = vm.allPresets.getOrNull(vm.preset)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton({ ask = true }) { Text("Simpan preset") }
+        OutlinedButton(onImport) { Text("Impor") }
+        OutlinedButton({ vm.sharePreset(vm.preset) }) { Text("Bagikan") }
+        OutlinedButton({ vm.exportPreset(vm.preset) }) { Text("Ke Download") }
+        if (cur?.user == true) TextButton({ vm.deleteUserPreset(vm.preset) }) { Text("Hapus") }
+    }
+    if (ask) {
+        var name by remember { mutableStateOf(cur?.takeIf { it.user }?.name ?: "") }
+        AlertDialog(
+            onDismissRequest = { ask = false },
+            confirmButton = { TextButton({ vm.saveUserPreset(name); ask = false }, enabled = name.isNotBlank()) { Text("Simpan") } },
+            dismissButton = { TextButton({ ask = false }) { Text("Batal") } },
+            title = { Text("Simpan preset") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Menyimpan semua nilai slider saat ini. Nama yang sama akan ditimpa.", fontSize = 12.sp)
+                    OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text("Nama preset") })
+                }
+            }
+        )
     }
 
     GROUPS.forEachIndexed { i, (title, specs) ->

@@ -1,7 +1,9 @@
 package com.hdrmerge
 
 import android.app.Application
+import android.content.ClipData
 import android.content.ContentValues
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Environment
@@ -13,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.chaquo.python.Python
@@ -81,10 +84,11 @@ val BANDS = listOf("red" to "Merah", "orange" to "Oranye", "yellow" to "Kuning",
 val MIXER_CH = listOf("h" to "Hue", "s" to "Saturasi", "l" to "Luminance", "g" to "Gradasi (terang ↔ gelap)")
 val MIXER_SPECS: List<Spec> = BANDS.flatMap { (k, _) -> MIXER_CH.map { (c, n) -> Spec("mx_${k}_$c", n, -1f, 1f, 0f) } }
 
-val DEFAULT_VALS: Map<String, Float> = (GROUPS.flatMap { it.second } + MIXER_SPECS).associate { it.key to it.def }
+val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS).associateBy { it.key }
+val DEFAULT_VALS: Map<String, Float> = SPEC_BY_KEY.mapValues { it.value.def }
 
 /** Studio mulai dari "Netral" (semua slider di nilai netral); "Default" = preset awal yang dulu otomatis terpasang. Nilai preset = tebakan terarah, belum dikalibrasi */
-data class Preset(val name: String, val values: Map<String, Float>)
+data class Preset(val name: String, val values: Map<String, Float>, val user: Boolean = false, val file: String? = null)
 val PRESETS = listOf(
     Preset("Netral", emptyMap()),
     Preset("Default", mapOf("vig" to 0.6f, "hue_l" to 0.3f, "depth" to 0.3f, "texture" to 0.3f, "dehaze" to 0.15f, "sharp" to 1.2f)),
@@ -100,7 +104,28 @@ val PRESETS = listOf(
     Preset("Hidup (ala iPhone)", mapOf("vig" to 0.6f, "contrast" to 0.25f, "depth" to 0.5f, "hue_l" to 0.6f, "sat" to 1.1f, "vibrance" to 0.5f, "pop" to 1.2f,
         "clarity" to 0.7f, "texture" to 0.35f, "dehaze" to 0.25f, "sharp" to 1.3f)),
 )
-fun presetVals(i: Int): Map<String, Float> = DEFAULT_VALS + PRESETS[i].values
+
+/** berkas preset (.hdrpreset = JSON): {"format":"hdrpreset","schema":1,"name":..,"values":{kunci: nilai}}. Dipakai Studio (dan nanti kamera). */
+const val PRESET_EXT = "hdrpreset"
+
+fun presetToJson(p: Preset): String = JSONObject().apply {
+    put("format", "hdrpreset"); put("schema", 1); put("app", "HdrMerge"); put("name", p.name)
+    put("values", JSONObject().apply { p.values.toSortedMap().forEach { (k, v) -> put(k, v.toDouble()) } })
+}.toString(2)
+
+/** impor aman: kunci yang tidak dikenal diabaikan, nilai dibatasi ke rentang slider. Juga menerima .json datar {kunci: nilai}. null = bukan preset */
+fun presetFromJson(text: String, fallbackName: String): Preset? = runCatching {
+    val o = JSONObject(text)
+    val v = o.optJSONObject("values") ?: o
+    val vals = mutableMapOf<String, Float>()
+    for (k in v.keys()) {
+        val spec = SPEC_BY_KEY[k] ?: continue
+        val d = v.optDouble(k)
+        if (!d.isNaN() && !d.isInfinite()) vals[k] = d.toFloat().coerceIn(spec.min, spec.max)
+    }
+    if (vals.isEmpty()) null
+    else Preset(o.optString("name", "").trim().ifEmpty { fallbackName }.take(40), vals, user = true)
+}.getOrNull()
 
 /** UI state + jobs: (0) merge frames -> HDR DNG, (1) pick an existing merged DNG; both can open the JPEG studio (live preview). */
 class MainVm(private val app: Application) : AndroidViewModel(app) {
@@ -117,8 +142,11 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     // studio
     var studioOn by mutableStateOf(false)
+    var userPresets by mutableStateOf<List<Preset>>(emptyList())
+    val allPresets: List<Preset> get() = PRESETS + userPresets
     var preset by mutableIntStateOf(0)
-    var vals by mutableStateOf(presetVals(0))
+    var vals by mutableStateOf(DEFAULT_VALS)
+    var notice by mutableStateOf<String?>(null)
     var preview by mutableStateOf<ImageBitmap?>(null)
     var defaultPreview by mutableStateOf<ImageBitmap?>(null)
     var showDefault by mutableStateOf(false)
@@ -129,6 +157,10 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     private var previewJob: Job? = null
     private var stamp = ""
     private var saveCount = 0
+
+    init { loadUserPresets() }
+
+    fun presetVals(i: Int): Map<String, Float> = DEFAULT_VALS + (allPresets.getOrNull(i)?.values ?: emptyMap())
 
     val canStart: Boolean
         get() = !running && !saving && if (mode == 0) frames.size >= 2 && (saveDng || saveJpg) else single != null
@@ -251,6 +283,88 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
                 vals = vals + ("temp" to o.getDouble("temp").toFloat()) + ("tint" to o.getDouble("tint").toFloat())
                 requestPreview(0)
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- preset sendiri (simpan / impor / bagikan)
+    private fun presetDir() = File(app.filesDir, "presets").apply { mkdirs() }
+    private fun fileName(name: String) =
+        name.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_').ifEmpty { "preset" } + ".$PRESET_EXT"
+
+    private fun loadUserPresets() {
+        userPresets = (presetDir().listFiles() ?: emptyArray())
+            .filter { it.name.endsWith(".$PRESET_EXT") }
+            .mapNotNull { f -> runCatching { presetFromJson(f.readText(), f.nameWithoutExtension) }.getOrNull()?.copy(file = f.name) }
+            .sortedBy { it.name.lowercase(Locale.ROOT) }
+    }
+
+    private fun selectUser(name: String) {
+        val i = allPresets.indexOfFirst { it.user && it.name == name }
+        if (i >= 0) preset = i
+    }
+
+    /** menyimpan SEMUA nilai slider saat ini; nama sama = ditimpa */
+    fun saveUserPreset(name: String) {
+        val n = name.trim().take(40)
+        if (n.isEmpty()) return
+        runCatching { File(presetDir(), fileName(n)).writeText(presetToJson(Preset(n, vals))) }
+            .onSuccess { loadUserPresets(); selectUser(n); notice = "Preset \"$n\" disimpan" }
+            .onFailure { notice = "Gagal menyimpan preset: ${it.message}" }
+    }
+
+    fun deleteUserPreset(i: Int) {
+        val p = allPresets.getOrNull(i) ?: return
+        if (!p.user || p.file == null) return
+        File(presetDir(), p.file).delete()
+        loadUserPresets(); preset = 0; notice = "Preset \"${p.name}\" dihapus (nilai slider tetap)"
+    }
+
+    /** dari tombol Impor, "Buka dengan" di file manager, atau Bagikan ke HdrMerge */
+    fun importPreset(uri: Uri) {
+        viewModelScope.launch {
+            val p = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = app.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                    check(bytes.size <= 256_000) { "berkas terlalu besar" }
+                    presetFromJson(bytes.toString(Charsets.UTF_8), nameOf(uri).substringBeforeLast('.'))
+                        ?.also { File(presetDir(), fileName(it.name)).writeText(presetToJson(it)) }
+                }.getOrNull()
+            }
+            if (p == null) { notice = "Bukan berkas preset yang valid"; return@launch }
+            loadUserPresets()
+            notice = "Preset \"${p.name}\" diimpor (${p.values.size} nilai)"
+            if (studioOn) { selectUser(p.name); vals = presetVals(preset); requestPreview(0) }
+        }
+    }
+
+    private fun presetFile(i: Int): File? {
+        val p = allPresets.getOrNull(i) ?: return null
+        val f = File(File(app.cacheDir, "share").apply { mkdirs() }, fileName(p.name))
+        f.writeText(presetToJson(Preset(p.name, DEFAULT_VALS + p.values)))     // nilai lengkap, juga untuk preset bawaan
+        return f
+    }
+
+    fun sharePreset(i: Int) {
+        val f = presetFile(i) ?: return
+        runCatching {
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", f)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, uri); putExtra(Intent.EXTRA_SUBJECT, f.name)
+                clipData = ClipData.newRawUri(f.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            app.startActivity(Intent.createChooser(send, "Bagikan preset").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        }.onFailure { notice = "Gagal membagikan: ${it.message}" }
+    }
+
+    /** cadangan ke Download/HdrMerge (data aplikasi ikut terhapus saat uninstall, file di Download tidak) */
+    fun exportPreset(i: Int) {
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching { val f = presetFile(i)!!; export(f, f.name, "application/octet-stream") }
+            }
+            notice = r.fold({ "Preset disimpan: $it" }, { "Gagal menyimpan ke Download: ${it.message}" })
         }
     }
 
