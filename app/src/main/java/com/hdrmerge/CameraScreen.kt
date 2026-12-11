@@ -5,7 +5,8 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.view.OrientationEventListener
-import android.view.TextureView
+import android.opengl.GLSurfaceView
+import android.view.SurfaceHolder
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -70,7 +71,8 @@ fun CameraScreen(vm: MainVm) {
     var showLog by remember { mutableStateOf(false) }
 
     BackHandler { if (showSettings) showSettings = false else vm.cameraOn = false }
-    LaunchedEffect(Unit) { cam.loadLenses(); if (!granted) ask.launch(Manifest.permission.CAMERA) }
+    LaunchedEffect(Unit) { cam.loadLenses(); cam.updateLut(); if (!granted) ask.launch(Manifest.permission.CAMERA) }
+    LaunchedEffect(cam.lutOn) { cam.renderer.lutOn = cam.lutOn; cam.renderer.view?.requestRender() }
     DisposableEffect(Unit) {
         val act = ctx as? Activity
         val old = act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -100,10 +102,22 @@ fun CameraScreen(vm: MainVm) {
         }
 
         // ---- viewfinder 3:4
-        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).background(Color(0xFF111111))) {
-            if (granted) AndroidView(factory = { c -> TextureView(c).apply { surfaceTextureListener = cam.texListener } }, modifier = Modifier.fillMaxSize())
+        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f)) {
+            if (granted) AndroidView(factory = { c ->
+                GLSurfaceView(c).apply {
+                    setEGLContextClientVersion(3)
+                    cam.renderer.view = this
+                    setRenderer(cam.renderer)
+                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(h: SurfaceHolder) {}
+                        override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
+                        override fun surfaceDestroyed(h: SurfaceHolder) { cam.stop() }
+                    })
+                }
+            }, modifier = Modifier.fillMaxSize())
             else Text("Izin kamera dibutuhkan", color = Color.White, modifier = Modifier.align(Alignment.Center).clickable { ask.launch(Manifest.permission.CAMERA) })
-            Text(cam.meter, color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+            Text(cam.meter + if (cam.lutOn) "  ·  pratinjau preset (perkiraan)" else "", color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0x66000000), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
             if (cam.status.isNotEmpty()) Text(cam.status, color = Color.White, fontSize = 12.sp,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
@@ -118,7 +132,7 @@ fun CameraScreen(vm: MainVm) {
                 val on = i == cam.presetIdx
                 Text(if (p.user) "★ ${p.name}" else p.name, color = if (on) Color.Black else Color.White, fontSize = 12.sp,
                     modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(if (on) Gold else Color(0x22FFFFFF))
-                        .clickable { cam.presetIdx = i }.padding(horizontal = 12.dp, vertical = 5.dp))
+                        .clickable { cam.selectPreset(i) }.padding(horizontal = 12.dp, vertical = 5.dp))
             }
         }
 
@@ -154,18 +168,29 @@ fun CameraScreen(vm: MainVm) {
     }
 }
 
-/** penggaris Pro: ISO, rana (skala log), jumlah frame, jarak EV */
+/** Pro: pusat bracket dari AE atau manual; ISO selalu tetap, hanya rana yang bergerak di antara frame */
 @Composable
 private fun ProPanel(cam: CamCtl) {
     val l = cam.lens ?: return
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         fun lg(v: Float) = ln(v.toDouble()).toFloat()
-        val isoLo = lg(l.isoMin.toFloat()); val isoHi = lg(l.isoMax.toFloat())
-        Text("ISO ${cam.iso.roundToInt()}", color = Color.White, fontSize = 12.sp)
-        Slider(lg(cam.iso).coerceIn(isoLo, isoHi), { cam.setPro(isoV = exp(it.toDouble()).toFloat()) }, valueRange = isoLo..isoHi)
-        val eLo = lg(maxOf(l.expMin, 125_000L).toFloat()); val eHi = lg(minOf(l.expMax, 1_000_000_000L).toFloat())
-        Text("Rana ${expStr(cam.expNs.toLong())}", color = Color.White, fontSize = 12.sp)
-        Slider(lg(cam.expNs).coerceIn(eLo, eHi), { cam.setPro(exp = exp(it.toDouble()).toFloat()) }, valueRange = eLo..eHi)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            listOf("Pusat: AE", "Pusat: rana manual").forEachIndexed { i, name ->
+                val on = cam.proCenter == i
+                Text(name, color = if (on) Color.Black else Color.White, fontSize = 12.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(if (on) Gold else Color(0x22FFFFFF))
+                        .clickable { cam.selectCenter(i) }.padding(horizontal = 12.dp, vertical = 5.dp))
+            }
+            if (cam.proCenter == 1) TextButton({ cam.fromMeter() }) { Text("dari AE", color = Gold, fontSize = 12.sp) }
+        }
+        if (cam.proCenter == 1) {
+            val isoLo = lg(l.isoMin.toFloat()); val isoHi = lg(l.isoMax.toFloat())
+            Text("ISO ${cam.iso.roundToInt()} (tetap)", color = Color.White, fontSize = 12.sp)
+            Slider(lg(cam.iso).coerceIn(isoLo, isoHi), { cam.setPro(isoV = exp(it.toDouble()).toFloat()) }, valueRange = isoLo..isoHi)
+            val eLo = lg(maxOf(l.expMin, 125_000L).toFloat()); val eHi = lg(minOf(l.expMax, 1_000_000_000L).toFloat())
+            Text("Rana tengah ${expStr(cam.expNs.toLong())}", color = Color.White, fontSize = 12.sp)
+            Slider(lg(cam.expNs).coerceIn(eLo, eHi), { cam.setPro(exp = exp(it.toDouble()).toFloat()) }, valueRange = eLo..eHi)
+        } else Text("Titik tengah = eksposur AE saat ini (${cam.meter}); ISO tetap, rana bergerak", color = Dim, fontSize = 11.sp)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Frame ${cam.proFrames}", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
             Text("Jarak ${"%.1f".format(cam.proStep)} EV", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
@@ -184,6 +209,7 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         .verticalScroll(rememberScrollState()).padding(12.dp)) {
         @Composable fun Opt(label: String, v: Boolean, set: (Boolean) -> Unit) =
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(v, set); Text(label, color = Color.White, fontSize = 13.sp) }
+        Opt("Pratinjau preset di viewfinder (warna & kurva saja)", cam.lutOn) { cam.lutOn = it }
         Opt("Hasil cepat (setengah resolusi)", cam.half) { cam.half = it }
         Opt("Simpan juga DNG HDR (Download/HdrMerge)", cam.keepDng) { cam.keepDng = it }
         Opt("Langsung buka Studio setelah jadi", cam.toStudio) { cam.toStudio = it }

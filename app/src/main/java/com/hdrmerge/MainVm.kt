@@ -169,7 +169,6 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     fun openCamera() {
         if (running || saving) return
         studioOn = false; preview = null; defaultPreview = null; crop = null; cropAt = null
-        cam.presetIdx = preset.coerceIn(0, allPresets.size - 1)
         cameraOn = true
     }
 

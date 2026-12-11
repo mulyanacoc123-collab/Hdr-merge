@@ -3,7 +3,11 @@ package com.hdrmerge
 import android.app.Application
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
-import android.view.TextureView
+import android.content.Context
+import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,12 +55,18 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     private val jobs = Channel<CamJob>(Channel.UNLIMITED)
     private val logFile = File(app.filesDir, "camera_log.txt")
     private var tex: SurfaceTexture? = null
+    private val prefs = app.getSharedPreferences("cam", Context.MODE_PRIVATE)
+    private var savedLensId = prefs.getString("lens", "") ?: ""
+    private var savedOpt = prefs.getString("opt", "") ?: ""
+    val renderer = LutRenderer({ st -> vm.viewModelScope.launch { tex = st; reopen() } }, { log("GL: $it") })
 
     var lenses by mutableStateOf<List<LensInfo>>(emptyList())
     var lensIdx by mutableIntStateOf(0)
     var optIdx by mutableIntStateOf(0)                     // format/ukuran RAW lensa terpilih
     var mode by mutableIntStateOf(0)                       // 0 = FOTO (otomatis), 1 = PRO
     var presetIdx by mutableIntStateOf(0)
+    var proCenter by mutableIntStateOf(0)                  // Pro: 0 = pusat dari AE, 1 = pusat manual (ISO tetap, rana bergerak)
+    var lutOn by mutableStateOf(true)                      // pratinjau preset di viewfinder
     var iso by mutableFloatStateOf(400f)
     var expNs by mutableFloatStateOf(33_000_000f)
     var proFrames by mutableIntStateOf(3)
@@ -74,7 +84,12 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     @Volatile var deviceDeg = 0                            // orientasi HP (OrientationEventListener)
 
     init {
+        loadSettings()
         recover()
+        vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx) }
+                .collect { saveSettings() }
+        }
         vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
         vm.viewModelScope.launch {                         // info eksposur viewfinder
             while (isActive) {
@@ -86,6 +101,22 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
                 delay(500)
             }
         }
+    }
+
+    private fun loadSettings() {
+        half = prefs.getBoolean("half", true); keepDng = prefs.getBoolean("keepDng", false); toStudio = prefs.getBoolean("toStudio", false)
+        mode = prefs.getInt("mode", 0); iso = prefs.getFloat("iso", 400f); expNs = prefs.getFloat("expNs", 33_000_000f)
+        proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
+        lutOn = prefs.getBoolean("lutOn", true)
+        val pn = prefs.getString("preset", "") ?: ""
+        presetIdx = vm.allPresets.indexOfFirst { it.name == pn }.coerceAtLeast(0)
+    }
+
+    private fun saveSettings() {
+        prefs.edit().putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
+            .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
+            .putBoolean("lutOn", lutOn).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
+            .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
     }
 
     /** saat aplikasi dibuka: burst yang belum selesai diproses ulang (maks. 2 kali percobaan), sisa lainnya dihapus */
@@ -139,16 +170,39 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         lenses = runCatching { engine.lenses() }.onFailure { log("daftar lensa gagal: $it") }.getOrDefault(emptyList())
         log("lensa belakang: " + lenses.joinToString { "${it.id}=${it.label} raw=${it.raw} manual=${it.manual} ISO ${it.isoMin}-${it.isoMax} [${it.rawOpts.joinToString { o -> o.label }}]" })
         if (lenses.isEmpty()) status = "Tidak ada kamera belakang yang terbaca"
-    }
-
-    val texListener = object : TextureView.SurfaceTextureListener {
-        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { tex = st; reopen() }
-        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { tex = null; stop(); return true }
-        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        lensIdx = lenses.indexOfFirst { it.id == savedLensId }.coerceAtLeast(0)                 // pulihkan pilihan terakhir
+        optIdx = lens?.rawOpts?.indexOfFirst { it.label == savedOpt }?.coerceAtLeast(0) ?: 0
     }
 
     fun proShot(): Shot = Shot(expNs.roundToLong(), iso.toInt(), 0f)
+
+    /** eksposur manual untuk viewfinder hanya bila Pro dengan pusat manual; selain itu AE */
+    private fun previewShot(): Shot? = if (mode == 1 && proCenter == 1) proShot() else null
+
+    /** ISO dan rana manual diambil dari eksposur AE saat ini */
+    fun fromMeter() { val b = engine.meterShot(); iso = b.iso.toFloat(); expNs = b.expNs.toFloat(); setPro() }
+
+    // ---- LUT preset di viewfinder: dibuat Python (cache per isi preset), digambar shader GPU
+    private var lutJob: Job? = null
+    fun selectPreset(i: Int) { presetIdx = i; updateLut() }
+    fun updateLut() {
+        lutJob?.cancel()
+        lutJob = vm.viewModelScope.launch {
+            val js = JSONObject().apply { vm.presetVals(presetIdx).toSortedMap().forEach { (k, v) -> put(k, v.toDouble()) } }.toString()
+            val name = MessageDigest.getInstance("MD5").digest(js.toByteArray()).joinToString("") { "%02x".format(it) }
+            val f = File(File(app.filesDir, "luts").apply { mkdirs() }, "$name.lut")
+            val bytes = withContext(Dispatchers.Default) {                       // bukan antrean proses: LUT tidak menunggu merge
+                runCatching {
+                    if (f.length() != 33 * 33 * 33 * 3L) {
+                        val r = Python.getInstance().getModule("pipeline").callAttr("make_lut", js, f.absolutePath).toString()
+                        check(r == "OK") { r }
+                    }
+                    f.readBytes()
+                }.onFailure { log("LUT gagal: ${it.message}") }.getOrNull()
+            }
+            renderer.setLut(bytes)
+        }
+    }
 
     fun reopen() {
         val t = tex ?: return; val l = lens ?: return
@@ -156,7 +210,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val o = opt ?: l.rawOpts.first()
         vm.viewModelScope.launch {
             camLock.withLock {
-                runCatching { engine.open(l, o, t); engine.startPreview(if (mode == 1) proShot() else null); status = "" }
+                runCatching { engine.open(l, o, t); engine.startPreview(previewShot()); status = "" }
                     .onFailure { status = "Kamera gagal dibuka: ${it.message}"; log(status) }
             }
         }
@@ -168,12 +222,13 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     fun selectLens(i: Int) { if (i != lensIdx) { lensIdx = i; optIdx = 0; reopen() } }
     fun selectOpt(i: Int) { optIdx = i; reopen() }
     fun switchMode(m: Int) {
-        if (m == 1 && mode != 1) { val b = engine.meterShot(); iso = b.iso.toFloat(); expNs = b.expNs.toFloat() }   // Pro mulai dari eksposur otomatis
-        mode = m; engine.startPreview(if (m == 1) proShot() else null)
+        if (m == 1 && mode != 1 && !prefs.contains("iso")) fromMeter()                       // pertama kali: Pro mulai dari eksposur AE
+        mode = m; engine.startPreview(previewShot())
     }
+    fun selectCenter(c: Int) { proCenter = c; engine.startPreview(previewShot()) }
     fun setPro(isoV: Float? = null, exp: Float? = null) {
         isoV?.let { iso = it }; exp?.let { expNs = it }
-        if (mode == 1) engine.startPreview(proShot())
+        if (mode == 1 && proCenter == 1) engine.startPreview(proShot())
     }
 
     /** TIFF Orientation dari orientasi sensor + orientasi HP (kamera belakang) */
@@ -188,16 +243,22 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         capturing = true
         val stamp = stampNow()
         val dir = File(app.filesDir, "camera/burst_$stamp")
-        val (shots, txt) = if (mode == 1) planPro(proShot(), proFrames, proStep, l) else planAuto(engine.meterShot(), engine.hist, l)
+        val (shots, txt) = when {
+            mode == 0 -> planAuto(engine.meterShot(), engine.hist, l)
+            proCenter == 0 -> planShutter(engine.meterShot(), proFrames, proStep, l, "AE")
+            else -> planShutter(proShot(), proFrames, proStep, l, "Rana manual")
+        }
         val pIdx = presetIdx
         val params = JSONObject().apply { vm.presetVals(pIdx).forEach { (k, v) -> put(k, v.toDouble()) } }.toString()
-        log("POTRET ${if (mode == 1) "PRO" else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")
+        log("POTRET ${if (mode == 1) "PRO-" + (if (proCenter == 0) "AE" else "RANA") else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")
         log(txt)
         if (!l.manual) log("PERINGATAN: lensa tanpa kontrol manual -> semua frame memakai eksposur otomatis yang sama")
         vm.viewModelScope.launch {
-            val n = runCatching { camLock.withLock { engine.burst(shots, dir, orientTiff()) } }
-                .onFailure { log("burst GAGAL: $it") }.getOrDefault(0)
-            if (mode == 1) engine.startPreview(proShot())
+            val r = runCatching { camLock.withLock { engine.burst(shots, dir, orientTiff()) } }
+                .onFailure { log("burst GAGAL: $it") }
+            val n = r.getOrDefault(0)
+            engine.startPreview(previewShot())                      // selalu hidupkan lagi viewfinder setelah burst
+            if (r.isFailure) reopen()                               // sesi mungkin rusak: buka ulang agar bisa memotret lagi tanpa keluar aplikasi
             capturing = false
             if (n >= 2) {
                 val job = CamJob(dir, stamp, params, pIdx, if (half) 0.5 else 1.0, keepDng, toStudio)

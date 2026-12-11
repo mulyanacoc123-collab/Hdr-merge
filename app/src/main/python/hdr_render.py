@@ -244,22 +244,23 @@ def band_weights(h):
     return [gi / tot * cover for gi in g]
 
 
-def _pop_block(e, p, G, full):
+def _pop_block(e, p, G, full, smooth=True):
     L, a, b = rgb2lab(e)
+    gb = (lambda x, sg: cv2.GaussianBlur(x, (0, 0), sg)) if smooth else (lambda x, sg: x)          # smooth=False: per piksel murni (LUT)
     if full and p['cdenoise'] > 0.01:                                                    # denoise chroma, tepi mengikuti terang
         r = 3 if p['cdenoise'] <= 1 else 5; k = min(p['cdenoise'], 1.0) * 0.85; g = L / 100.
         a = a * (1 - k) + guided(g, a, r, 0.03 ** 2) * k; b = b * (1 - k) + guided(g, b, r, 0.03 ** 2) * k
     if 'k' not in G:
         C = np.hypot(a, b); mid = (L > 25) & (L < 85) & (C > 2); G['k'] = float(np.clip(np.median(C[mid]) / 9.0, 0.3, 1.0)) if mid.any() else 1.0
     k = G['k']
-    a_s = cv2.GaussianBlur(a, (0, 0), 2.0); b_s = cv2.GaussianBlur(b, (0, 0), 2.0); Cs = np.hypot(a_s, b_s); Ls = cv2.GaussianBlur(L, (0, 0), 2.0)
+    a_s = gb(a, 2.0); b_s = gb(b, 2.0); Cs = np.hypot(a_s, b_s); Ls = gb(L, 2.0)
     hs = (np.degrees(np.arctan2(b_s, a_s)) + 360) % 360
     gate = sstep((Cs - 9 * k) / (9 * k)) * sstep((Ls - 22) / 14) * (1 - sstep((Cs - 48 * k) / (22 * k)))
     wg = hue_w(hs, 130, 26) * gate
     wr = np.clip(hue_w(hs, 28, 16) + hue_w(hs, 345, 16), 0, 1) * sstep((Cs - 16 * k) / (10 * k)) * sstep((Ls - 30) / 14) * (1 - sstep((Cs - 55 * k) / (20 * k)))
     ws = hue_w(hs, 205, 22) * sstep((Cs - 6 * k) / (6 * k)) * sstep((Ls - 60) / 20)
     boost = p['pop'] * (0.45 * wg * p['pop_green'] + 0.30 * wr * p['pop_red'] + 0.30 * ws * p['pop_sky'])
-    scale = 1 + cv2.GaussianBlur(boost, (0, 0), 1.0) * (0.5 + 0.5 * sstep((Ls - 10) / 22))      # hanya BOOST yang diredam di gelap (dulu seluruh chroma ikut turun)
+    scale = 1 + gb(boost, 1.0) * (0.5 + 0.5 * sstep((Ls - 10) / 22))      # hanya BOOST yang diredam di gelap (dulu seluruh chroma ikut turun)
     if p['depth'] != 0: scale = scale * (1 + p['depth'] * 0.7 * (1 - sstep(Ls / 60)) * sstep(Ls / 6))   # warna gelap-menengah lebih pekat
     dh = 0.0; ds = 0.0; dl = 0.0
     mixing = any(p['mx_%s_%s' % (bn, c)] != 0 for bn in BANDS for c in 'hslg')
@@ -364,3 +365,25 @@ def auto_wb():
     sR, sB = Gc / R, Gc / B
     t = float(np.clip(np.log2(sR / sB) / 0.9, -1, 1)); ti = float(np.clip(0.5 * np.log2(sR * sB) / 0.3, -1, 1))
     return json.dumps(dict(temp=round(t, 2), tint=round(ti, 2)))
+
+
+# ------------------------------------------------------------------ LUT viewfinder (v18)
+def make_lut(js, out, n=33):
+    """LUT 3D n^3 (uint8 RGB, urutan: B paling lambat, R paling cepat) untuk viewfinder: gambar pratinjau kamera (sRGB dari ISP) ->
+    tampilan preset. Hanya bagian GLOBAL preset (kecerahan, bayangan/highlight, kompresi rentang, WB, kontras, kurva, saturasi,
+    pop, color mixer, gradasi, kedalaman). Efek lokal (clarity, tekstur, dehaze, ketajaman, denoise, vignette) tidak bisa masuk LUT."""
+    p = params(js)
+    g = np.linspace(0, 1, n, dtype=np.float32); B, Gg, R = np.meshgrid(g, g, g, indexing='ij')
+    e = np.ascontiguousarray(np.stack([R, Gg, B], -1).reshape(n * n, n, 3))
+    lin = dec_s(e) * np.array([2 ** (0.45 * p['temp']), 2 ** (-0.3 * p['tint']), 2 ** (-0.45 * p['temp'])], np.float32)
+    lin = lin * (p['key'] / DEFAULTS['key'])
+    Y = np.maximum(lum(lin), 1e-5); L = np.log2(Y); piv = np.log2(0.18)
+    L2 = piv + (L - piv) * (p['rng'] / DEFAULTS['rng']) ** 0.5
+    L2 = L2 + p['shadows'] * sstep((piv - L2 + 1.0) / 3.0) - p['highlights'] * sstep((L2 - piv + 1.0) / 3.0)
+    lin = lin * (np.power(2.0, L2) / Y)[..., None]
+    e2 = np.clip(enc_s(lin), -0.5, 1.5).astype(np.float32)
+    q = dict(p); q.update(clarity=0.0, texture=0.0, dehaze=0.0, sharp=0.0)
+    G = {'bp': 0.0, 'k': 0.7}
+    e3 = finish(e2, q, G, H=n * n, sharpen=False)
+    e4 = _pop_block(np.ascontiguousarray(e3, dtype=np.float32), q, G, False, smooth=False)
+    np.clip(e4 * 255 + 0.5, 0, 255).astype(np.uint8).tofile(out)

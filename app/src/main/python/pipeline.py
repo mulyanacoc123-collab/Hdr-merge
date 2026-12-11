@@ -63,3 +63,11 @@ def cam_process(burst_dir, out_dng, out_jpg, params_json, scale, log_path):
 def cam_diag(diag_dir, small_zip, full_zip, log_path):
     _setup(log_path)
     return _safe(camera_raw.diag, diag_dir, small_zip, full_zip)
+
+
+def make_lut(params_json, out_path):
+    """dipanggil dari thread lain (bukan antrean proses): fungsi murni, tidak menyentuh sesi Studio"""
+    try:
+        hdr_render.make_lut(params_json, out_path); return 'OK'
+    except Exception:
+        return 'ERROR ' + traceback.format_exc()[-300:]

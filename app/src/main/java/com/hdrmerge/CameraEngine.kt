@@ -340,10 +340,15 @@ fun planAuto(base: Shot, hist: IntArray, l: LensInfo, handheldMaxNs: Long = 66_0
     return shots to txt
 }
 
-/** Pro: n frame berjarak `step` EV di sekitar eksposur manual (step 0 = eksposur sama, rata-rata noise) */
-fun planPro(base: Shot, n: Int, step: Float, l: LensInfo): Pair<List<Shot>, String> {
-    val shots = (0 until n).map { i -> shotFor(base, (i - (n - 1) / 2f) * step, l, Long.MAX_VALUE) }
-    return shots to "Pro: %d frame: %s".format(n, shots.joinToString { "ISO %d %s".format(it.iso, expStr(it.expNs)) })
+/** n frame berjarak `step` EV di sekitar titik tengah (AE atau manual): ISO TETAP, hanya rana yang bergerak (step 0 = eksposur sama) */
+fun planShutter(center: Shot, n: Int, step: Float, l: LensInfo, label: String): Pair<List<Shot>, String> {
+    val iso = center.iso.coerceIn(l.isoMin, l.isoMax)
+    val shots = (0 until n).map { i ->
+        val ev = (i - (n - 1) / 2f) * step
+        val t = (center.expNs * 2.0.pow(ev.toDouble())).coerceIn(l.expMin.toDouble(), l.expMax.toDouble()).toLong()
+        Shot(t, iso, ev)
+    }
+    return shots to "%s: ISO %d tetap, %d frame: %s".format(label, iso, n, shots.joinToString { "%+.1f EV %s".format(it.ev, expStr(it.expNs)) })
 }
 
 fun shotFor(base: Shot, ev: Float, l: LensInfo, maxNs: Long): Shot {
