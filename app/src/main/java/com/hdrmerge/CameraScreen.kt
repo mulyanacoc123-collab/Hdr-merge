@@ -132,7 +132,7 @@ fun CameraScreen(vm: MainVm) {
                 val on = m == cam.mode
                 Text(name, color = when { m < 0 -> Color(0x55FFFFFF); on -> Gold; else -> Color.White }, fontSize = 13.sp,
                     fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).clickable(enabled = m >= 0 && !cam.capturing) { cam.setMode(m) })
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).clickable(enabled = m >= 0 && !cam.capturing) { cam.switchMode(m) })
             }
         }
 

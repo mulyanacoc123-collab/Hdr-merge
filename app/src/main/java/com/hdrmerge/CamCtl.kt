@@ -115,7 +115,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
 
     fun selectLens(i: Int) { if (i != lensIdx) { lensIdx = i; optIdx = 0; reopen() } }
     fun selectOpt(i: Int) { optIdx = i; reopen() }
-    fun setMode(m: Int) {
+    fun switchMode(m: Int) {
         if (m == 1 && mode != 1) { val b = engine.meterShot(); iso = b.iso.toFloat(); expNs = b.expNs.toFloat() }   // Pro mulai dari eksposur otomatis
         mode = m; engine.startPreview(if (m == 1) proShot() else null)
     }
