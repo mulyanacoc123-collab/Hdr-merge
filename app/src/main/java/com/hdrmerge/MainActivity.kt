@@ -290,7 +290,7 @@ private fun GradingPanel(vm: MainVm) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(name, fontSize = 12.sp, color = if (sel == i) MaterialTheme.colorScheme.primary else Color.Unspecified)
                 ColorWheel(vm.vals["cg${k}_h"] ?: 0f, vm.vals["cg${k}_s"] ?: 0f, sel == i,
-                    onChange = { h, a -> vm.setVals(mapOf("cg${k}_h" to h, "cg${k}_s" to a)) },
+                    onChange = { h, a -> vm.putVals(mapOf("cg${k}_h" to h, "cg${k}_s" to a)) },
                     onReset = { vm.resetWheel(k) }, onTouch = { sel = i })
             }
         }

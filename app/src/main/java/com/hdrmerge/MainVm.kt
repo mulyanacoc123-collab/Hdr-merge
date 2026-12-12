@@ -282,7 +282,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- studio: live preview
     fun setVal(key: String, v: Float) { vals = vals + (key to v); requestPreview() }
-    fun setVals(m: Map<String, Float>) { vals = vals + m; requestPreview() }
+    fun putVals(m: Map<String, Float>) { vals = vals + m; requestPreview() }
     fun resetWheel(r: String) { vals = vals + listOf("h", "s", "l", "x").associate { "cg${r}_$it" to 0f }; requestPreview(0) }
     fun reset() { vals = presetVals(preset); requestPreview(0) }
     fun applyPreset(i: Int) { preset = i; vals = presetVals(i); requestPreview(0) }
