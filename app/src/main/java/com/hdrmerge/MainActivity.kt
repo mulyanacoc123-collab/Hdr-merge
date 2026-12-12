@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -250,6 +251,11 @@ private fun StudioControls(vm: MainVm, onImport: () -> Unit) {
         if (open) specs.forEach { s -> Knob(s.label, vm.vals[s.key] ?: s.def, s.min..s.max) { v -> vm.setVal(s.key, v) } }
     }
 
+    // color grading 3 arah
+    var gradOpen by remember { mutableStateOf(false) }
+    TextButton({ gradOpen = !gradOpen }) { Text((if (gradOpen) "▼ " else "▶ ") + "Color grading 3 arah (roda: bayangan / tengah / sorotan)") }
+    if (gradOpen) GradingPanel(vm)
+
     // color mixer
     var mixOpen by remember { mutableStateOf(false) }
     var band by remember { mutableIntStateOf(3) }
@@ -273,6 +279,29 @@ private fun StudioControls(vm: MainVm, onImport: () -> Unit) {
         Text(if (vm.saving) "Menyimpan JPEG…" else "Simpan JPEG")
     }
     if (vm.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+}
+
+/** tiga roda warna + kontrol di bawah roda terpilih (luminance, saturasi, reset) + blending dan balance */
+@Composable
+private fun GradingPanel(vm: MainVm) {
+    var sel by remember { mutableIntStateOf(1) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        WHEELS.forEachIndexed { i, (k, name) ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(name, fontSize = 12.sp, color = if (sel == i) MaterialTheme.colorScheme.primary else Color.Unspecified)
+                ColorWheel(vm.vals["cg${k}_h"] ?: 0f, vm.vals["cg${k}_s"] ?: 0f, sel == i,
+                    onChange = { h, a -> vm.setVals(mapOf("cg${k}_h" to h, "cg${k}_s" to a)) },
+                    onReset = { vm.resetWheel(k) }, onTouch = { sel = i })
+            }
+        }
+    }
+    val (k, name) = WHEELS[sel]
+    Text("$name: geser titik di roda (pusat = netral, tepi = kuat). Ketuk dua kali = reset roda itu.", fontSize = 11.sp)
+    Knob("$name: luminance", vm.vals["cg${k}_l"] ?: 0f, -1f..1f) { vm.setVal("cg${k}_l", it) }
+    Knob("$name: saturasi", vm.vals["cg${k}_x"] ?: 0f, -1f..1f) { vm.setVal("cg${k}_x", it) }
+    TextButton({ vm.resetWheel(k) }) { Text("Reset $name") }
+    Knob("Blending (lebar peralihan antar bayangan / tengah / sorotan)", vm.vals["cg_blend"] ?: 0.5f, 0f..1f) { vm.setVal("cg_blend", it) }
+    Knob("Balance (kiri = bayangan lebih sempit, kanan = bayangan lebih luas)", vm.vals["cg_bal"] ?: 0f, -1f..1f) { vm.setVal("cg_bal", it) }
 }
 
 @Composable

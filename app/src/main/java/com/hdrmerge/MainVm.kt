@@ -41,6 +41,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
     "Cahaya" to listOf(
         Spec("key", "Kecerahan", 0.06f, 0.8f, 0.2f),
         Spec("rng", "Kompresi rentang (stop), kecil = bayangan terangkat", 2f, 14f, 6f),
+        Spec("rng_area", "Area kompresi rentang (kiri = hanya bayangan, tengah = semua, kanan = hanya sorotan / bayangan terlindungi)", -1f, 1f, 0f),
         Spec("shadows", "Bayangan (angkat / turunkan)", -2f, 5f, 0f),
         Spec("highlights", "Highlight (tekan / angkat)", -2f, 5f, 0f),
         Spec("shlim", "Batas angkat bayangan (stop; kanan = tanpa batas)", 0.5f, 8f, 2.5f),
@@ -59,6 +60,18 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("pop_red", "Pop merah", 0f, 3f, 1f),
         Spec("hue_l", "Gradasi SEMUA warna (terang → kuning/hangat, gelap → sejuk)", -2f, 2f, 0f),
     ),
+    "Titik putih (area paling terang)" to listOf(
+        Spec("wp_lvl", "Titik putih (kiri = turunkan, kanan = naikkan)", -1f, 1f, 0f),
+        Spec("wp_rng", "Jangkauan titik putih (kanan = sampai lebih jauh ke bawah dari putih)", 0f, 1f, 0.5f),
+        Spec("wp_tint", "Tint titik putih (← kebiruan   kekuningan →)", -1f, 1f, 0f),
+        Spec("wp_sat", "Saturasi khusus area titik putih", -1f, 1f, 0f),
+    ),
+    "Area gelap (kepekatan, saturasi, tepi)" to listOf(
+        Spec("dk_val", "Kepekatan nilai gelap (kanan = lebih pekat, kiri = lebih terang)", -1f, 1f, 0f),
+        Spec("dk_th", "Batas area gelap yang diatur (kanan = jangkauan lebih terang)", 5f, 60f, 30f),
+        Spec("dk_edge", "Tepi area (kiri = tegas / clipping, kanan = sangat halus)", 0f, 1f, 0.5f),
+        Spec("dk_sat", "Saturasi area gelap", -1f, 1f, 0f),
+    ),
     "Lensa ultrawide (vignette)" to listOf(
         Spec("vig", "Koreksi vignette (terangkan sudut)", 0f, 4f, 0f),
         Spec("vig_shape", "Bentuk vignette (kiri = tengah, kanan = pinggir)", -1f, 1f, 0f),
@@ -70,7 +83,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("dehaze", "Dehaze (kurangi kabut)", 0f, 2.5f, 0f),
         Spec("clarity", "Clarity (ketegasan tepi)", 0f, 3f, 0.5f),
         Spec("nprot", "Lindungi dari noise: clarity/tekstur/ketajaman tidak menguatkan noise (0 = mati)", 0f, 6f, 3f),
-        Spec("nmag", "Redam derau warna (magenta/hijau) di area gelap", 0f, 2f, 1.5f),
+        Spec("nmag", "Redam derau magenta (bintik warna) di area gelap", 0f, 2f, 1.5f),
         Spec("prot", "Lindungi area gelap dari dehaze/clarity/tekstur (0 = mati)", 0f, 1f, 0.85f),
         Spec("prot_th", "Batas area gelap yang dilindungi (kanan = lebih banyak)", 0.05f, 0.7f, 0.3f),
         Spec("texture", "Tekstur (detail halus)", -1.5f, 2.5f, 0f),
@@ -87,7 +100,14 @@ val BANDS = listOf("red" to "Merah", "orange" to "Oranye", "yellow" to "Kuning",
 val MIXER_CH = listOf("h" to "Hue", "s" to "Saturasi", "l" to "Luminance", "g" to "Gradasi (terang ↔ gelap)")
 val MIXER_SPECS: List<Spec> = BANDS.flatMap { (k, _) -> MIXER_CH.map { (c, n) -> Spec("mx_${k}_$c", n, -1f, 1f, 0f) } }
 
-val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS).associateBy { it.key }
+/** color grading 3 arah: per rentang (s = bayangan, m = tengah, h = sorotan) hue 0..360, kekuatan, luminance, saturasi; plus blending dan balance */
+val WHEELS = listOf("s" to "Bayangan", "m" to "Tengah", "h" to "Sorotan")
+val WHEEL_SPECS: List<Spec> = WHEELS.flatMap { (r, n) -> listOf(
+    Spec("cg${r}_h", "$n: hue", 0f, 360f, 0f), Spec("cg${r}_s", "$n: kekuatan", 0f, 1f, 0f),
+    Spec("cg${r}_l", "$n: luminance", -1f, 1f, 0f), Spec("cg${r}_x", "$n: saturasi", -1f, 1f, 0f)) } +
+    listOf(Spec("cg_blend", "Blending", 0f, 1f, 0.5f), Spec("cg_bal", "Balance", -1f, 1f, 0f))
+
+val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS + WHEEL_SPECS).associateBy { it.key }
 val DEFAULT_VALS: Map<String, Float> = SPEC_BY_KEY.mapValues { it.value.def }
 
 /** Studio mulai dari "Netral" (semua slider di nilai netral); "Default" = preset awal yang dulu otomatis terpasang. Nilai preset = tebakan terarah, belum dikalibrasi */
@@ -262,6 +282,8 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- studio: live preview
     fun setVal(key: String, v: Float) { vals = vals + (key to v); requestPreview() }
+    fun setVals(m: Map<String, Float>) { vals = vals + m; requestPreview() }
+    fun resetWheel(r: String) { vals = vals + listOf("h", "s", "l", "x").associate { "cg${r}_$it" to 0f }; requestPreview(0) }
     fun reset() { vals = presetVals(preset); requestPreview(0) }
     fun applyPreset(i: Int) { preset = i; vals = presetVals(i); requestPreview(0) }
     fun resetBand(k: String) { vals = vals + MIXER_CH.map { "mx_${k}_${it.first}" to 0f }; requestPreview(0) }

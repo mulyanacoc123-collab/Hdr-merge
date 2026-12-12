@@ -22,7 +22,10 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
-                prot=0.85, prot_th=0.3, shlim=2.5, nprot=3.0, nmag=1.5)
+                prot=0.85, prot_th=0.3, shlim=2.5, nprot=3.0, nmag=1.5,
+                rng_area=0.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
+for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
+    for _c, _v in (('h', 0.0), ('s', 0.0), ('l', 0.0), ('x', 0.0)): DEFAULTS['cg%s_%s' % (_r, _c)] = _v
 for _b in BANDS:
     for _c in 'hslg':
         DEFAULTS['mx_%s_%s' % (_b, _c)] = 0.0
@@ -177,7 +180,11 @@ def tonemap(x, p, G, r=None):
         lo, hi = np.percentile(base[::4, ::4], [0.5, 99.5]); G['piv'] = float(np.median(base[::4, ::4]))
         G['c'] = float(np.clip(p['rng'] / max(hi - lo, 1e-3), 0.25, 1.4)); G['range'] = float(hi - lo)
     piv, c = G['piv'], G['c']
-    base2 = piv + (base - piv) * c
+    ar = float(np.clip(p['rng_area'], -1, 1))                                 # v21: area kompresi. 0 = seluruh rentang; +1 = hanya sorotan (bayangan terlindungi); -1 = hanya bayangan
+    if ar == 0: base2 = piv + (base - piv) * c
+    else:
+        c_hi = 1 - (1.0 if ar >= 0 else 1 + ar) * (1 - c); c_lo = 1 - (1.0 if ar <= 0 else 1 - ar) * (1 - c)
+        sw = sstep((base - piv + 1.0) / 2.0); base2 = piv + (base - piv) * (c_lo + (c_hi - c_lo) * sw)
     dg = 1.0 + 0.25 * sstep((base - (piv - 6)) / 3)
     if 'norm' not in G:                                                       # exposure normalisation measured WITHOUT the shadows/highlights sliders
         G['norm'] = 0.75 / float(np.percentile(np.power(2.0, base2 + dg * det)[::4, ::4], 90))
@@ -286,6 +293,9 @@ def _pop_block(e, p, G, full, smooth=True):
         wd = 1 - sstep((L - 10) / 40.0)
         if wd.max() > 0.02:
             nm_ = float(np.clip(p['nmag'], 0, 2)); r_ = int(6 + 4 * nm_) if full else int(3 + 2 * nm_); gL = L / 100.
+            am = cv2.medianBlur(np.ascontiguousarray(a, dtype=np.float32), 5); bm = cv2.medianBlur(np.ascontiguousarray(b, dtype=np.float32), 5)      # bintik warna tunggal (impuls) dipotong ke median sekitar
+            tc = 3.0 + 3.0 * (2.0 - nm_)
+            a = a - wd * (a - (am + np.clip(a - am, -tc, tc))); b = b - wd * (b - (bm + np.clip(b - bm, -tc, tc)))
             a_l = guided(gL, a, r_, 0.02 ** 2); b_l = guided(gL, b, r_, 0.02 ** 2)
             k_ = np.clip(0.5 * nm_, 0, 0.95) * wd
             a = a * (1 - k_) + a_l * k_; b = b * (1 - k_) + b_l * k_
@@ -315,7 +325,47 @@ def _pop_block(e, p, G, full, smooth=True):
         th = np.radians(dh); ct, st = np.cos(th), np.sin(th)
         a, b = a * ct - b * st, a * st + b * ct
         L = L + dl
-    return lab2rgb_gm(np.clip(L, 0, 100), a * scale, b * scale)
+    a, b = a * scale, b * scale
+    a, b, L = grade(L, a, b, p, gb)
+    return lab2rgb_gm(np.clip(L, 0, 100), a, b)
+
+
+def tone_weights(L, p):
+    """bobot bayangan / tengah / sorotan (jumlah = 1) dari terang Lab. cg_bal menggeser titik tengah, cg_blend lebar peralihan."""
+    Lb = 50.0 + 25.0 * p['cg_bal']; B = 8.0 + 40.0 * p['cg_blend']
+    ws = 1 - sstep((L - (Lb - B)) / B); wh = sstep((L - Lb) / B)
+    return ws, np.clip(1 - ws - wh, 0, 1), wh
+
+
+def grade(L, a, b, p, gb):
+    """v21: color grading 3 arah (roda), titik putih, area gelap. Semua di ruang Lab per piksel (kroma / terang), sebelum pemetaan gamut."""
+    wheels = any(p['cg%s_%s' % (r, c)] != 0 for r in 'smh' for c in 'slx')
+    dark = p['dk_val'] != 0 or p['dk_sat'] != 0
+    white = p['wp_lvl'] != 0 or p['wp_tint'] != 0 or p['wp_sat'] != 0
+    if not (wheels or dark or white): return a, b, L
+    Lw = gb(L, 1.5)                                                               # bobot dari terang yang sedikit dihaluskan (tidak ikut noise)
+    if wheels:
+        ws, wm, wh = tone_weights(Lw, p)
+        for r, w in (('s', ws), ('m', wm), ('h', wh)):
+            sx = p['cg%s_x' % r]
+            if sx != 0: k = 1 + w * sx; a = a * k; b = b * k                         # saturasi rentang itu
+            st = p['cg%s_s' % r]
+            if st != 0:                                                              # tint: geser kroma ke arah hue roda
+                th = np.radians(p['cg%s_h' % r]); a = a + w * st * 35.0 * np.cos(th); b = b + w * st * 35.0 * np.sin(th)
+            ll = p['cg%s_l' % r]
+            if ll != 0: L = L + w * ll * 18.0                                        # luminance rentang itu
+    if dark:
+        th0 = p['dk_th']; f = 1.0 + 29.0 * p['dk_edge']                              # dk_th = terang Lab batas area gelap; dk_edge = kelembutan tepi (0 = tegas / clipping)
+        f = max(f, 0.45 * abs(p['dk_val']) * th0 * sstep(p['dk_edge'] / 0.3))        # tepi minimal agar urutan terang-gelap tidak terbalik (kecuali tepi tegas yang disengaja)
+        wd = 1 - sstep((Lw - (th0 - f)) / (2 * f))
+        if p['dk_sat'] != 0: k = 1 + wd * p['dk_sat']; a = a * k; b = b * k           # saturasi area gelap
+        if p['dk_val'] != 0: L = L * (1 - 0.5 * p['dk_val'] * wd)                    # kepekatan nilai: + lebih pekat, - lebih terang
+    if white:
+        lthr = 88.0 - 38.0 * p['wp_rng']; ww = sstep((Lw - lthr) / max(100.0 - lthr, 1.0))   # wp_rng = seberapa jauh ke bawah dari putih area ini
+        if p['wp_tint'] != 0: b = b + ww * p['wp_tint'] * 28.0                        # kiri = kebiruan, kanan = kekuningan
+        if p['wp_sat'] != 0: k = 1 + ww * p['wp_sat'] * 2.0; a = a * k; b = b * k     # saturasi khusus area titik putih (juga menguatkan tint-nya)
+        if p['wp_lvl'] != 0: L = L + ww * p['wp_lvl'] * 15.0                          # titik putih: naikkan / turunkan area paling terang
+    return a, b, L
 
 
 def pop(e, p, G, full=False):
@@ -362,9 +412,9 @@ def close():
 
 def _globals(p):
     """statistik tampilan, diukur sekali di proxy dengan semua slider netral (hanya kompresi rentang dan WB yang mengubahnya)"""
-    key = (round(p['rng'], 3), round(p['temp'], 3), round(p['tint'], 3))
+    key = (round(p['rng'], 3), round(p['temp'], 3), round(p['tint'], 3), round(p['rng_area'], 3))
     if key not in _GC:
-        pn = dict(DEFAULTS); pn.update(rng=p['rng'], temp=p['temp'], tint=p['tint'])
+        pn = dict(DEFAULTS); pn.update(rng=p['rng'], temp=p['temp'], tint=p['tint'], rng_area=p['rng_area'])
         G = {}; render_img(cam_to_lin(_S['proxy'], pn), pn, G, full=False); _GC[key] = G
     return _GC[key]
 
@@ -418,7 +468,9 @@ def make_lut(js, out, n=33):
     lin = dec_s(e) * np.array([2 ** (0.45 * p['temp']), 2 ** (-0.3 * p['tint']), 2 ** (-0.45 * p['temp'])], np.float32)
     lin = lin * (p['key'] / DEFAULTS['key'])
     Y = np.maximum(lum(lin), 1e-5); L = np.log2(Y); piv = np.log2(0.18)
-    L2 = piv + (L - piv) * (p['rng'] / DEFAULTS['rng']) ** 0.5
+    cf = (p['rng'] / DEFAULTS['rng']) ** 0.5; ar = float(np.clip(p['rng_area'], -1, 1))
+    c_hi = 1 - (1.0 if ar >= 0 else 1 + ar) * (1 - cf); c_lo = 1 - (1.0 if ar <= 0 else 1 - ar) * (1 - cf)
+    L2 = piv + (L - piv) * (c_lo + (c_hi - c_lo) * sstep((L - piv + 1.0) / 2.0))
     L2 = L2 + p['shadows'] * sstep((piv - L2 + 1.0) / 3.0) - p['highlights'] * sstep((L2 - piv + 1.0) / 3.0)
     ratio = 1 + (lin / Y[..., None] - 1) * 1.12                                  # tonemap() menaikkan kroma 12% sebelum dienkode
     lin = ratio * np.power(2.0, L2)[..., None]
