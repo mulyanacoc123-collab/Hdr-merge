@@ -10,7 +10,9 @@ import android.view.SurfaceHolder
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -45,6 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -84,22 +91,9 @@ fun CameraScreen(vm: MainVm) {
         onDispose { ol.disable(); act?.requestedOrientation = old; cam.stop() }
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
-        // ---- bar atas: kembali, lensa, pengaturan
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton({ vm.cameraOn = false }) { Text("←", color = Color.White, fontSize = 20.sp) }
-            Spacer(Modifier.weight(1f))
-            cam.lenses.forEachIndexed { i, l ->
-                val on = i == cam.lensIdx
-                Box(Modifier.padding(horizontal = 4.dp).size(44.dp).clip(CircleShape)
-                    .background(if (on) Color(0x33FFFFFF) else Color.Transparent).clickable { cam.selectLens(i) },
-                    contentAlignment = Alignment.Center) {
-                    Text(l.label, color = if (on) Gold else Dim, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            TextButton({ showSettings = !showSettings }) { Text("⚙", color = if (showSettings) Gold else Color.White, fontSize = 20.sp) }
-        }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Column(Modifier.fillMaxSize()) {
+        Spacer(Modifier.height(56.dp))                              // ruang bar atas (digambar belakangan, lihat bawah)
 
         // ---- viewfinder 3:4
         Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f)) {
@@ -117,6 +111,14 @@ fun CameraScreen(vm: MainVm) {
                 }
             }, modifier = Modifier.fillMaxSize())
             else Text("Izin kamera dibutuhkan", color = Color.White, modifier = Modifier.align(Alignment.Center).clickable { ask.launch(Manifest.permission.CAMERA) })
+            Canvas(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { o -> cam.tapFocus(o.x / size.width, o.y / size.height) } }) {
+                cam.focusPt?.let { (u, v) -> drawCircle(Gold, radius = 38.dp.toPx(), center = Offset(u * size.width, v * size.height), style = Stroke(3.dp.toPx())) }
+            }
+            if (cam.capturing) Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
+                if (cam.total > 0) CircularProgressIndicator(progress = cam.done.toFloat() / cam.total, color = Gold, trackColor = Color(0x55FFFFFF), strokeWidth = 6.dp, modifier = Modifier.size(96.dp))
+                else CircularProgressIndicator(color = Gold, strokeWidth = 6.dp, modifier = Modifier.size(96.dp))
+                if (cam.total > 0) Text("${cam.done}/${cam.total}", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
             Text(cam.meter + if (cam.lutOn) "  ·  pratinjau preset (perkiraan)" else "", color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0x66000000), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
             if (cam.status.isNotEmpty()) Text(cam.status, color = Color.White, fontSize = 12.sp,
@@ -136,6 +138,7 @@ fun CameraScreen(vm: MainVm) {
             }
         }
 
+        FocusEvRow(cam)
         if (cam.mode == 1) ProPanel(cam)
         Spacer(Modifier.weight(1f))
 
@@ -164,6 +167,46 @@ fun CameraScreen(vm: MainVm) {
             Box(Modifier.size(56.dp).clip(CircleShape).background(Color(0xFF222222)).clickable {
                 if (cam.lenses.isNotEmpty()) cam.selectLens((cam.lensIdx + 1) % cam.lenses.size)
             }, contentAlignment = Alignment.Center) { Text("⟲", color = Color.White, fontSize = 22.sp) }
+        }
+    }
+    // ---- bar atas: kembali, lensa, flash, pengaturan. Digambar PALING AKHIR: GLSurfaceView (SurfaceView) menghapus apa pun yang digambar sebelumnya
+    Row(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton({ vm.cameraOn = false }) { Text("←", color = Color.White, fontSize = 22.sp) }
+        Spacer(Modifier.weight(1f))
+        cam.lenses.forEachIndexed { i, l ->
+            val on = i == cam.lensIdx
+            Box(Modifier.padding(horizontal = 4.dp).size(44.dp).clip(CircleShape)
+                .background(if (on) Color(0x33FFFFFF) else Color.Transparent).clickable { cam.selectLens(i) },
+                contentAlignment = Alignment.Center) {
+                Text(l.label, color = if (on) Gold else Dim, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        if (cam.lens?.flash == true) TextButton({ cam.toggleFlash() }) { Text("⚡", color = if (cam.flashOn) Gold else Dim, fontSize = 20.sp) }
+        TextButton({ showSettings = !showSettings }) { Text("⚙", color = if (showSettings) Gold else Color.White, fontSize = 20.sp) }
+    }
+    }
+}
+
+/** fokus (AF / manual) dan kompensasi EV */
+@Composable
+private fun FocusEvRow(cam: CamCtl) {
+    val l = cam.lens ?: return
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (l.af && l.minFocus > 0f) {
+            Text("AF", color = if (cam.focusMode == 0) Color.Black else Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(if (cam.focusMode == 0) Gold else Color(0x22FFFFFF))
+                    .clickable { cam.autoFocus() }.padding(horizontal = 12.dp, vertical = 5.dp))
+            Column(Modifier.weight(1f)) {
+                Text(when (cam.focusMode) { 1 -> "Fokus manual: " + (if (cam.focusVal < 0.2f) "∞" else "%.0f cm".format(100f / cam.focusVal)); 2 -> "Fokus terkunci (ketuk gambar untuk pindah)"; else -> "Fokus otomatis (ketuk objek untuk fokus)" },
+                    color = Dim, fontSize = 10.sp)
+                Slider(cam.focusVal.coerceIn(0f, l.minFocus), { cam.setFocus(it) }, valueRange = 0f..l.minFocus)
+            }
+        } else Text("Lensa fokus tetap", color = Dim, fontSize = 11.sp, modifier = Modifier.weight(1f))
+        if (l.aeMax > 0 && (cam.mode == 0 || cam.proCenter == 0)) Column(Modifier.weight(1f)) {
+            Text("EV %+.1f".format(cam.evComp), color = Dim, fontSize = 10.sp)
+            val lo = l.aeMin * l.aeStep; val hi = l.aeMax * l.aeStep
+            Slider(cam.evComp.coerceIn(lo, hi), { cam.setEv((it * 3).roundToInt() / 3f) }, valueRange = lo..hi)
         }
     }
 }
@@ -209,6 +252,7 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         .verticalScroll(rememberScrollState()).padding(12.dp)) {
         @Composable fun Opt(label: String, v: Boolean, set: (Boolean) -> Unit) =
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(v, set); Text(label, color = Color.White, fontSize = 13.sp) }
+        Opt("Bunyi tit tiap frame tertangkap (jangan gerak sampai nada panjang)", cam.sound) { cam.sound = it }
         Opt("Pratinjau preset di viewfinder (warna & kurva saja)", cam.lutOn) { cam.lutOn = it }
         Opt("Hasil cepat (setengah resolusi)", cam.half) { cam.half = it }
         Opt("Simpan juga DNG HDR (Download/HdrMerge)", cam.keepDng) { cam.keepDng = it }

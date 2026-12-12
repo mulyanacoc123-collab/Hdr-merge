@@ -4,6 +4,8 @@ import android.app.Application
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.content.Context
+import android.media.AudioManager
+import android.media.ToneGenerator
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +31,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /** satu foto yang menunggu diproses (merge + JPEG) di background */
@@ -67,6 +70,15 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var presetIdx by mutableIntStateOf(0)
     var proCenter by mutableIntStateOf(0)                  // Pro: 0 = pusat dari AE, 1 = pusat manual (ISO tetap, rana bergerak)
     var lutOn by mutableStateOf(true)                      // pratinjau preset di viewfinder
+    var focusMode by mutableIntStateOf(0)                  // 0 = AF kontinu, 1 = manual, 2 = kunci di titik sentuhan
+    var focusVal by mutableFloatStateOf(0f)                // dioptri (0 = tak terhingga, besar = dekat)
+    var evComp by mutableFloatStateOf(0f)                  // kompensasi EV (mode FOTO dan Pro-AE)
+    var flashOn by mutableStateOf(false)
+    var sound by mutableStateOf(true)                      // bunyi tit tiap frame tertangkap
+    var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
+    var total by mutableIntStateOf(0)
+    var focusPt by mutableStateOf<Pair<Float, Float>?>(null)
+    private val tone by lazy { runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 100) }.getOrNull() }
     var iso by mutableFloatStateOf(400f)
     var expNs by mutableFloatStateOf(33_000_000f)
     var proFrames by mutableIntStateOf(3)
@@ -87,7 +99,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
@@ -107,7 +119,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         half = prefs.getBoolean("half", true); keepDng = prefs.getBoolean("keepDng", false); toStudio = prefs.getBoolean("toStudio", false)
         mode = prefs.getInt("mode", 0); iso = prefs.getFloat("iso", 400f); expNs = prefs.getFloat("expNs", 33_000_000f)
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
-        lutOn = prefs.getBoolean("lutOn", true)
+        lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true)
         val pn = prefs.getString("preset", "") ?: ""
         presetIdx = vm.allPresets.indexOfFirst { it.name == pn }.coerceAtLeast(0)
     }
@@ -115,7 +127,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     private fun saveSettings() {
         prefs.edit().putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
-            .putBoolean("lutOn", lutOn).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
+            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
     }
 
@@ -217,9 +229,24 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
 
     fun stop() { vm.viewModelScope.launch { camLock.withLock { engine.close() } } }
-    fun release() { engine.release() }
+    fun release() { engine.release(); runCatching { tone?.release() } }
 
-    fun selectLens(i: Int) { if (i != lensIdx) { lensIdx = i; optIdx = 0; reopen() } }
+    fun selectLens(i: Int) { if (i != lensIdx) { lensIdx = i; optIdx = 0; autoFocus(); reopen() } }
+
+    // ---- fokus, EV, flash
+    fun autoFocus() { focusMode = 0; focusPt = null; engine.autoFocus(); engine.startPreview(previewShot()) }
+    fun setFocus(d: Float) { focusVal = d; focusMode = 1; focusPt = null; engine.focusMode = 1; engine.focusDist = d; engine.startPreview(previewShot()) }
+    fun tapFocus(u: Float, v: Float) {
+        if (capturing || lens?.af != true) return
+        focusMode = 2; focusPt = u to v; engine.tapFocus(u, v, previewShot())
+        vm.viewModelScope.launch { delay(1800); if (focusPt?.first == u) focusPt = null }
+    }
+    fun setEv(e: Float) {
+        evComp = e; val l = lens ?: return
+        engine.aeComp = (e / l.aeStep).roundToInt().coerceIn(l.aeMin, l.aeMax); engine.startPreview(previewShot())
+    }
+    fun toggleFlash() { flashOn = !flashOn; engine.flashOn = flashOn; engine.startPreview(previewShot()) }
+    private fun beep(long: Boolean = false) { if (sound) runCatching { tone?.startTone(if (long) ToneGenerator.TONE_PROP_BEEP2 else ToneGenerator.TONE_PROP_BEEP, if (long) 200 else 70) } }
     fun selectOpt(i: Int) { optIdx = i; reopen() }
     fun switchMode(m: Int) {
         if (m == 1 && mode != 1 && !prefs.contains("iso")) fromMeter()                       // pertama kali: Pro mulai dari eksposur AE
@@ -254,12 +281,14 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         log(txt)
         if (!l.manual) log("PERINGATAN: lensa tanpa kontrol manual -> semua frame memakai eksposur otomatis yang sama")
         vm.viewModelScope.launch {
-            val r = runCatching { camLock.withLock { engine.burst(shots, dir, orientTiff()) } }
+            done = 0; total = shots.size
+            val r = runCatching { camLock.withLock { engine.burst(shots, dir, orientTiff()) { n -> done = n; beep() } } }
                 .onFailure { log("burst GAGAL: $it") }
             val n = r.getOrDefault(0)
             engine.startPreview(previewShot())                      // selalu hidupkan lagi viewfinder setelah burst
             if (r.isFailure) reopen()                               // sesi mungkin rusak: buka ulang agar bisa memotret lagi tanpa keluar aplikasi
             capturing = false
+            if (n >= 2) beep(long = true)                           // selesai menangkap: HP boleh digerakkan
             if (n >= 2) {
                 val job = CamJob(dir, stamp, params, pIdx, if (half) 0.5 else 1.0, keepDng, toStudio)
                 runCatching { job.save(0) }

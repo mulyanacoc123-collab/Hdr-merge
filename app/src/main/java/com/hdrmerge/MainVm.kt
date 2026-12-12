@@ -43,6 +43,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("rng", "Kompresi rentang (stop), kecil = bayangan terangkat", 2f, 14f, 6f),
         Spec("shadows", "Bayangan (angkat / turunkan)", -2f, 5f, 0f),
         Spec("highlights", "Highlight (tekan / angkat)", -2f, 5f, 0f),
+        Spec("shlim", "Batas angkat bayangan (stop; kanan = tanpa batas)", 0.5f, 8f, 2.5f),
         Spec("midtone", "Midtone", -1f, 1.5f, 0f),
         Spec("contrast", "Kontras", -1.5f, 1.5f, 0f),
         Spec("blackpt", "Titik hitam (kiri = pudar)", -1f, 2f, 0f),

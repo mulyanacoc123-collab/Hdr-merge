@@ -22,7 +22,7 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
-                prot=0.85, prot_th=0.3)
+                prot=0.85, prot_th=0.3, shlim=2.5)
 for _b in BANDS:
     for _c in 'hslg':
         DEFAULTS['mx_%s_%s' % (_b, _c)] = 0.0
@@ -182,7 +182,11 @@ def tonemap(x, p, G, r=None):
     if 'norm' not in G:                                                       # exposure normalisation measured WITHOUT the shadows/highlights sliders
         G['norm'] = 0.75 / float(np.percentile(np.power(2.0, base2 + dg * det)[::4, ::4], 90))
     base2 = base2 + p['shadows'] * sstep((piv - base + 1.0) / 3.0) - p['highlights'] * sstep((base - piv + 1.0) / 3.0)
-    Yo = np.power(2.0, base2 + dg * det) * (G['norm'] * p['key'] / DEFAULTS['key'])
+    gk = G['norm'] * p['key'] / DEFAULTS['key']
+    Yo = np.power(2.0, base2 + dg * det) * gk
+    if p['shlim'] < 7.5:                                                    # v19: batas angkat bayangan (stop): bagian gelap tidak dinaikkan melebihi ini; sisanya dikerjakan di editor
+        gm = 2.0 ** p['shlim']; Yr = Y * gk; gr = Yo / np.maximum(Yr, 1e-9)
+        Yo = Yr * gr / np.power(1 + np.power(gr / gm, 4.0), 0.25)           # soft-min: gain <= gm
     yl = Yo * (1 + Yo / 9.0) / (1 + Yo)
     ratio = x / Y[..., None]; ratio = 1 + (ratio - 1) * 1.12
     return np.clip(enc_s(ratio * yl[..., None]), -0.5, 1.5)                  # tidak dipotong ke 0..1: gamut mapping di akhir (pop)
@@ -380,7 +384,8 @@ def make_lut(js, out, n=33):
     Y = np.maximum(lum(lin), 1e-5); L = np.log2(Y); piv = np.log2(0.18)
     L2 = piv + (L - piv) * (p['rng'] / DEFAULTS['rng']) ** 0.5
     L2 = L2 + p['shadows'] * sstep((piv - L2 + 1.0) / 3.0) - p['highlights'] * sstep((L2 - piv + 1.0) / 3.0)
-    lin = lin * (np.power(2.0, L2) / Y)[..., None]
+    ratio = 1 + (lin / Y[..., None] - 1) * 1.12                                  # tonemap() menaikkan kroma 12% sebelum dienkode
+    lin = ratio * np.power(2.0, L2)[..., None]
     e2 = np.clip(enc_s(lin), -0.5, 1.5).astype(np.float32)
     q = dict(p); q.update(clarity=0.0, texture=0.0, dehaze=0.0, sharp=0.0)
     G = {'bp': 0.0, 'k': 0.7}

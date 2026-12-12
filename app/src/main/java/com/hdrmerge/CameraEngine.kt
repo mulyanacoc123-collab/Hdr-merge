@@ -13,6 +13,7 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
@@ -44,6 +45,7 @@ data class LensInfo(
     val id: String, val label: String, val raw: Boolean, val manual: Boolean,
     val isoMin: Int, val isoMax: Int, val expMin: Long, val expMax: Long,
     val rawOpts: List<RawOpt>, val sensorDeg: Int, val af: Boolean,
+    val minFocus: Float = 0f, val flash: Boolean = false, val aeStep: Float = 0.1667f, val aeMin: Int = 0, val aeMax: Int = 0,
 )
 
 /** satu frame burst: waktu rana (ns), ISO, EV target relatif frame dasar */
@@ -72,6 +74,13 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
     private var opt: RawOpt? = null
     var lens: LensInfo? = null; private set
 
+    // kontrol viewfinder / burst (dipertahankan antar pembukaan kamera)
+    @Volatile var focusMode = 0                 // 0 = AF kontinu, 1 = manual (focusDist dioptri), 2 = AF sentuh (kunci di titik ketukan)
+    @Volatile var focusDist = 0f
+    @Volatile var aeComp = 0                    // indeks kompensasi EV (satuan CONTROL_AE_COMPENSATION_STEP)
+    @Volatile var flashOn = false               // senter menyala terus selama viewfinder + burst (cahaya konsisten antar frame)
+    private var afRegion: MeteringRectangle? = null
+
     @Volatile var lastResult: TotalCaptureResult? = null; private set
     @Volatile var hist = IntArray(256); private set          // histogram luma viewfinder (YUV kecil) untuk rencana bracket
 
@@ -98,6 +107,11 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                 iso?.lower ?: 100, iso?.upper ?: 1600, exp?.lower ?: 100_000L, exp?.upper ?: 500_000_000L,
                 opts, c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes,
+                c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+                c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
+                c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.1667f,
+                c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.lower ?: 0,
+                c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.upper ?: 0,
             )
         }.onFailure { log("lensa $id: ${it.message}") }.getOrNull()
     }
@@ -166,18 +180,52 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
         previewSurface?.let { b.addTarget(it) }
         if (yuvInSession) yuvReader?.let { b.addTarget(it.surface) }
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        if (l.af) b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        applyFocus(b, l)
+        if (flashOn && l.flash) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
         if (manual != null && l.manual) {
             val t = minOf(manual.expNs, 66_000_000L); val iso = (manual.iso * manual.expNs.toDouble() / t).roundToInt().coerceIn(l.isoMin, l.isoMax)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, t); b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-        } else b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        } else {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp.coerceIn(l.aeMin, l.aeMax))
+        }
         runCatching {
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, r: TotalCaptureResult) { lastResult = r }
             }, handler)
         }.onFailure { log("preview gagal: ${it.message}") }
     }
+
+    private fun applyFocus(b: CaptureRequest.Builder, l: LensInfo) {
+        if (!l.af) return
+        when (focusMode) {
+            1 -> { b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF); b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist.coerceIn(0f, l.minFocus)) }
+            2 -> { b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO); afRegion?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) } }
+            else -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
+    }
+
+    /** ketuk di viewfinder (u, v 0..1, tegak): fokus ke titik itu lalu kunci. Koordinat tegak -> koordinat sensor menurut orientasi sensor */
+    fun tapFocus(u: Float, v: Float, manual: Shot?) {
+        val d = device ?: return; val s = session ?: return; val l = lens ?: return; val c = chars ?: return
+        if (!l.af) return
+        val a = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val (sx, sy) = when (l.sensorDeg) { 90 -> v to 1f - u; 270 -> (1f - v) to u; 180 -> (1f - u) to (1f - v); else -> u to v }
+        val r = (0.07f * minOf(a.width(), a.height())).toInt()
+        val x = (a.left + sx * a.width()).toInt().coerceIn(a.left + r, a.right - r - 1); val y = (a.top + sy * a.height()).toInt().coerceIn(a.top + r, a.bottom - r - 1)
+        afRegion = MeteringRectangle(x - r, y - r, 2 * r, 2 * r, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+        focusMode = 2
+        startPreview(manual)
+        runCatching {
+            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            previewSurface?.let { b.addTarget(it) }
+            applyFocus(b, l); b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            s.capture(b.build(), null, handler)
+        }.onFailure { log("fokus sentuh gagal: ${it.message}") }
+    }
+
+    fun autoFocus() { focusMode = 0; afRegion = null }
 
     /** eksposur viewfinder saat ini (AE) sebagai frame dasar */
     fun meterShot(): Shot {
@@ -187,7 +235,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
 
     // ---------------------------------------------------------------- burst
     /** menangkap semua `shots` berurutan sebagai RAW; tiap frame -> f_<ts>.raw + f_<ts>.json (metadata lengkap) di `dir` */
-    suspend fun burst(shots: List<Shot>, dir: File, orient: Int): Int {
+    suspend fun burst(shots: List<Shot>, dir: File, orient: Int, onFrame: (Int) -> Unit = {}): Int {
         val s = session ?: error("kamera belum siap"); val d = device!!; val rr = rawReader!!; val l = lens!!; val o = opt!!
         dir.mkdirs()
         val n = shots.size
@@ -202,6 +250,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                 val p = img.planes[0]; val b = p.buffer; b.rewind(); val bytes = b.remaining()
                 FileOutputStream(File(dir, "f_${img.timestamp}.raw")).channel.use { ch -> while (b.hasRemaining()) ch.write(b) }
                 files[img.timestamp] = intArrayOf(p.rowStride, p.pixelStride, img.width, img.height, bytes)
+                onFrame(files.size)
             } catch (e: Exception) { log("tulis frame gagal: $e") } finally { img.close() }
             check()
         }, io)
@@ -216,9 +265,12 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                     set(CaptureRequest.SENSOR_EXPOSURE_TIME, sh.expNs); set(CaptureRequest.SENSOR_SENSITIVITY, sh.iso)
                     set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(sh.expNs, minFd))
                 }
-                if (l.af && focus != null) {                                  // fokus dikunci: semua frame sama tajam di bidang yang sama
+                if (l.af && focusMode == 1) {                                 // fokus manual
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist.coerceIn(0f, l.minFocus))
+                } else if (l.af && focus != null) {                           // fokus dikunci: semua frame sama tajam di bidang yang sama
                     set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
                 }
+                if (flashOn && l.flash) set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
             }.build()
         }
         val t0 = System.currentTimeMillis()
