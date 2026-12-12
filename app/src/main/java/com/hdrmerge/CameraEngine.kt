@@ -78,6 +78,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
     @Volatile var focusMode = 0                 // 0 = AF kontinu, 1 = manual (focusDist dioptri), 2 = AF sentuh (kunci di titik ketukan)
     @Volatile var focusDist = 0f
     @Volatile var aeComp = 0                    // indeks kompensasi EV (satuan CONTROL_AE_COMPENSATION_STEP)
+    @Volatile var nrOn = false                  // noise reduction + edge enhancement dari kamera saat burst (bawaan MATI: NR dikerjakan saat merge/Studio)
     @Volatile var flashOn = false               // senter menyala terus selama viewfinder + burst (cahaya konsisten antar frame)
     private var afRegion: MeteringRectangle? = null
 
@@ -271,6 +272,10 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                     set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
                 }
                 if (flashOn && l.flash) set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                val nrWant = if (nrOn) CameraMetadata.NOISE_REDUCTION_MODE_FAST else CameraMetadata.NOISE_REDUCTION_MODE_OFF
+                if ((chars!!.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)).contains(nrWant)) set(CaptureRequest.NOISE_REDUCTION_MODE, nrWant)
+                val edgeWant = if (nrOn) CameraMetadata.EDGE_MODE_FAST else CameraMetadata.EDGE_MODE_OFF
+                if ((chars!!.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)).contains(edgeWant)) set(CaptureRequest.EDGE_MODE, edgeWant)
             }.build()
         }
         val t0 = System.currentTimeMillis()
@@ -377,15 +382,15 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
 }
 
 /** rencana bracket otomatis dari histogram viewfinder: 3-7 frame, langkah 2 EV, frame terpanjang diulang bila bayangan banyak */
-fun planAuto(base: Shot, hist: IntArray, l: LensInfo, handheldMaxNs: Long = 66_000_000L): Pair<List<Shot>, String> {
+fun planAuto(base: Shot, hist: IntArray, l: LensInfo, biasHi: Boolean = true, handheldMaxNs: Long = 66_000_000L): Pair<List<Shot>, String> {
     val tot = hist.sum().coerceAtLeast(1).toFloat()
     val hi = (250..255).sumOf { hist[it] } / tot
     val lo = (0..16).sumOf { hist[it] } / tot
-    val evs = mutableListOf(-2f, 0f, 2f)
+    // biasHi: HDR diarahkan ke tengah dan sorotan (warna kaya, sorotan aman); bayangan tidak dikejar dengan frame +2/+4 EV yang berisik
+    val evs = if (biasHi) mutableListOf(-2f, 0f, 1f) else mutableListOf(-2f, 0f, 2f)
     if (hi > 0.03f) evs.add(0, -4f)
-    if (lo > 0.20f) evs.add(4f)
-    if (lo > 0.05f) evs.add(evs.last())
-    if (lo > 0.35f && evs.size < 7) evs.add(evs.last())
+    if (biasHi) { if (lo > 0.45f) evs.add(2f) }
+    else { if (lo > 0.20f) evs.add(4f); if (lo > 0.05f) evs.add(evs.last()); if (lo > 0.35f && evs.size < 7) evs.add(evs.last()) }
     val shots = evs.map { shotFor(base, it, l, handheldMaxNs) }
     val txt = "sorotan clip %.1f%%, bayangan gelap %.1f%% -> %d frame: %s".format(100 * hi, 100 * lo, shots.size,
         shots.joinToString { "%+.0f EV (ISO %d %s)".format(it.ev, it.iso, expStr(it.expNs)) })

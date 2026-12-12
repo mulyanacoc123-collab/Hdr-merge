@@ -22,7 +22,7 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
-                prot=0.85, prot_th=0.3, shlim=2.5)
+                prot=0.85, prot_th=0.3, shlim=2.5, nprot=3.0, nmag=1.5)
 for _b in BANDS:
     for _c in 'hslg':
         DEFAULTS['mx_%s_%s' % (_b, _c)] = 0.0
@@ -203,12 +203,35 @@ def defringe(e, strength):
     return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
 
 
+def noise_floor(Y):
+    """v20: lantai noise piksel-ke-piksel sebagai fungsi tingkat terang lokal, diukur dari gambar itu sendiri (berlaku di preview, 100%, simpan).
+    Residu high-pass -> varians lokal per tile -> per kelompok terang ambil persentil 20 (tile datar = lantai noise, tekstur tidak ikut)."""
+    hp = Y - cv2.GaussianBlur(Y, (0, 0), 1.2)
+    v = cv2.boxFilter(hp * hp, -1, (15, 15))[::12, ::12].ravel(); m = cv2.boxFilter(Y, -1, (15, 15))[::12, ::12].ravel()
+    qs = np.quantile(m, np.linspace(0, 1, 9)); idx = np.clip(np.searchsorted(qs, m, side='right') - 1, 0, 7)
+    cen, sg = [], []
+    for b in range(8):
+        sel = idx == b
+        if sel.sum() > 30: cen.append(float(m[sel].mean())); sg.append(float(np.sqrt(np.percentile(v[sel], 20)) / 0.9))
+    if len(cen) < 2: return np.array([0.0, 1.0]), np.array([0.01, 0.01])
+    return np.array(cen), np.maximum.accumulate(np.array(sg))
+
+
+def core(d, tau):
+    """detail yang sebesar noise tidak dikuatkan; detail nyata (> ~2x noise) tetap utuh. Menghilangkan bintik hitam/putih akibat clarity, tekstur, ketajaman"""
+    return d * sstep((np.abs(d) - 0.5 * tau) / np.maximum(1.5 * tau, 1e-6))
+
+
 def finish(e, p, G, H=None, sharpen=False):
     ycc = cv2.cvtColor(e, cv2.COLOR_RGB2YCrCb); Y = np.clip(ycc[..., 0], 0, 1)
     if 'bp' not in G: G['bp'] = float(np.percentile(Y[::4, ::4], 0.3)) * 0.9
     bp = G['bp'] + 0.10 * p['blackpt']; Y = np.clip((Y - bp) / (1 - bp), 0, 1)                             # de-fog: black point
     H = H or max(Y.shape)
-    w = 1.0
+    w = 1.0; tau = None
+    if p['nprot'] > 0 and (p['clarity'] != 0 or p['texture'] != 0 or (sharpen and p['sharp'] > 0)):
+        cen, sg = noise_floor(Y); s0 = max(1, int(max(Y.shape) / 300))
+        ll = cv2.resize(cv2.GaussianBlur(cv2.resize(Y, None, fx=1.0 / s0, fy=1.0 / s0, interpolation=cv2.INTER_AREA), (0, 0), 2.0), (Y.shape[1], Y.shape[0]), interpolation=cv2.INTER_LINEAR)
+        tau = (1.6 * p['nprot'] * np.interp(ll, cen, sg)).astype(np.float32)                # ambang detail per piksel, mengikuti tingkat terang lokal
     if p['prot'] > 0 and (p['dehaze'] > 0.001 or p['clarity'] != 0 or p['texture'] != 0):
         # v13: perlindungan area gelap. Terang lokal diukur pada gambar kecil (skala relatif ukuran gambar penuh -> preview, 100% dan simpan sama),
         # lalu efek dehaze / clarity / tekstur diredam di wilayah gelap (di sana efek itu hanya menghitamkan dan menguatkan noise)
@@ -222,7 +245,10 @@ def finish(e, p, G, H=None, sharpen=False):
         mn = cv2.resize(mn, (Y.shape[1], Y.shape[0]), interpolation=cv2.INTER_LINEAR); d = 0.45 * p['dehaze']
         Y = Y + w * (np.clip((Y - d * mn) / np.maximum(1 - d * mn, 0.2), 0, 1) - Y)
     for r, g in ((int(0.012 * H), 0.8 * p['clarity']), (int(0.05 * H), 1.0 * p['clarity']), (max(2, int(0.0035 * H)), 0.9 * p['texture'])):   # clarity (2 skala) + tekstur (halus)
-        if g != 0: Y = np.clip(Y + g * w * (Y - guided(Y, Y, max(r, 2), 0.03 ** 2 if r > 0.004 * H else 0.02 ** 2)), 0, 1)
+        if g != 0:
+            dd = Y - guided(Y, Y, max(r, 2), 0.03 ** 2 if r > 0.004 * H else 0.02 ** 2)
+            if tau is not None: dd = core(dd, tau * (1.0 if r <= 0.004 * H else 0.5))
+            Y = np.clip(Y + g * w * dd, 0, 1)
     cr, cb = ycc[..., 1] - 0.5, ycc[..., 2] - 0.5
     sat = 1.06 * p['sat'] * (1 + 0.15 * p['dehaze'])
     if p['vibrance'] > 0: sat = sat * (1 + p['vibrance'] * (1 - np.clip(np.hypot(cr, cb) / 0.15, 0, 1)))   # vibrance: mostly the dull colours
@@ -233,7 +259,9 @@ def finish(e, p, G, H=None, sharpen=False):
     Y = Y * (0.85 + 0.15 * sstep(Y / 0.2))                                                                   # smooth, slightly darker toe
     if sharpen and p['sharp'] > 0:
         gd = np.clip(Y / 0.15, 0, 1); b1 = cv2.GaussianBlur(Y, (0, 0), 1.1); b2 = cv2.GaussianBlur(Y, (0, 0), 3.0)
-        Y = np.clip(Y + gd * p['sharp'] * (0.9 * (Y - b1) + 0.35 * (b1 - b2)), 0, 1)                      # edge sharpening, guarded in the dark
+        d1 = Y - b1; d2 = b1 - b2
+        if tau is not None: d1 = core(d1, tau); d2 = core(d2, 0.6 * tau)
+        Y = np.clip(Y + gd * p['sharp'] * (0.9 * d1 + 0.35 * d2), 0, 1)                                    # edge sharpening, guarded in the dark, noise-cored
     ycc[..., 0] = Y
     return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)                                                            # TIDAK dipotong: gamut mapping di pop()
 
@@ -254,6 +282,14 @@ def _pop_block(e, p, G, full, smooth=True):
     if full and p['cdenoise'] > 0.01:                                                    # denoise chroma, tepi mengikuti terang
         r = 3 if p['cdenoise'] <= 1 else 5; k = min(p['cdenoise'], 1.0) * 0.85; g = L / 100.
         a = a * (1 - k) + guided(g, a, r, 0.03 ** 2) * k; b = b * (1 - k) + guided(g, b, r, 0.03 ** 2) * k
+    if p['nmag'] > 0 and smooth:                                                          # v20: derau warna (magenta/hijau) di area gelap: a*, b* dihaluskan lebar dengan panduan terang (tepi terjaga)
+        wd = 1 - sstep((L - 10) / 40.0)
+        if wd.max() > 0.02:
+            nm_ = float(np.clip(p['nmag'], 0, 2)); r_ = int(6 + 4 * nm_) if full else int(3 + 2 * nm_); gL = L / 100.
+            a_l = guided(gL, a, r_, 0.02 ** 2); b_l = guided(gL, b, r_, 0.02 ** 2)
+            k_ = np.clip(0.5 * nm_, 0, 0.95) * wd
+            a = a * (1 - k_) + a_l * k_; b = b * (1 - k_) + b_l * k_
+            a = np.where(a > 0, a * (1 - 0.25 * nm_ * wd * (1 - sstep((np.abs(a_l) - 8) / 10))), a)      # magenta yang tidak didukung wilayah sekitarnya diredam
     if 'k' not in G:
         C = np.hypot(a, b); mid = (L > 25) & (L < 85) & (C > 2); G['k'] = float(np.clip(np.median(C[mid]) / 9.0, 0.3, 1.0)) if mid.any() else 1.0
     k = G['k']

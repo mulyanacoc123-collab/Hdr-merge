@@ -74,6 +74,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var focusVal by mutableFloatStateOf(0f)                // dioptri (0 = tak terhingga, besar = dekat)
     var evComp by mutableFloatStateOf(0f)                  // kompensasi EV (mode FOTO dan Pro-AE)
     var flashOn by mutableStateOf(false)
+    var nrOn by mutableStateOf(false)                      // NR/edge kamera saat memotret
+    var biasHi by mutableStateOf(true)                     // bracket FOTO diarahkan ke tengah+sorotan
     var sound by mutableStateOf(true)                      // bunyi tit tiap frame tertangkap
     var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
     var total by mutableIntStateOf(0)
@@ -99,7 +101,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, biasHi) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
@@ -108,7 +110,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
                 engine.lastResult?.let { r ->
                     val e = r.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
                     val s = r.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: 0
-                    meter = "ISO $s · ${if (e > 0) expStr(e) else "-"}"
+                    val fd = r.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE)
+                    meter = "ISO $s · ${if (e > 0) expStr(e) else "-"}" + if (fd != null && lens?.af == true) " · F %.1f".format(fd) else ""
                 }
                 delay(500)
             }
@@ -116,10 +119,11 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
 
     private fun loadSettings() {
-        half = prefs.getBoolean("half", true); keepDng = prefs.getBoolean("keepDng", false); toStudio = prefs.getBoolean("toStudio", false)
+        half = prefs.getBoolean("half", false); keepDng = prefs.getBoolean("keepDng", false); toStudio = prefs.getBoolean("toStudio", false)
         mode = prefs.getInt("mode", 0); iso = prefs.getFloat("iso", 400f); expNs = prefs.getFloat("expNs", 33_000_000f)
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
-        lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true)
+        lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); biasHi = prefs.getBoolean("biasHi", true)
+        engine.nrOn = nrOn
         val pn = prefs.getString("preset", "") ?: ""
         presetIdx = vm.allPresets.indexOfFirst { it.name == pn }.coerceAtLeast(0)
     }
@@ -127,7 +131,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     private fun saveSettings() {
         prefs.edit().putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
-            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
+            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putBoolean("biasHi", biasHi).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
     }
 
@@ -245,6 +249,17 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         evComp = e; val l = lens ?: return
         engine.aeComp = (e / l.aeStep).roundToInt().coerceIn(l.aeMin, l.aeMax); engine.startPreview(previewShot())
     }
+    fun setNr(on: Boolean) { nrOn = on; engine.nrOn = on }
+    /** setelah slider fokus dilepas: catat fokus yang diminta vs yang dilaporkan kamera (bukti lensa benar-benar bergerak) */
+    fun logFocus() {
+        val want = focusVal
+        vm.viewModelScope.launch {
+            delay(500)
+            val r = engine.lastResult
+            log("fokus manual diminta %.2f dpt (%.0f cm) | kamera melaporkan %.2f dpt, AF state %s".format(want, if (want > 0.05f) 100f / want else 9999f,
+                r?.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f, r?.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE)))
+        }
+    }
     fun toggleFlash() { flashOn = !flashOn; engine.flashOn = flashOn; engine.startPreview(previewShot()) }
     private fun beep(long: Boolean = false) { if (sound) runCatching { tone?.startTone(if (long) ToneGenerator.TONE_PROP_BEEP2 else ToneGenerator.TONE_PROP_BEEP, if (long) 200 else 70) } }
     fun selectOpt(i: Int) { optIdx = i; reopen() }
@@ -271,7 +286,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val stamp = stampNow()
         val dir = File(app.filesDir, "camera/burst_$stamp")
         val (shots, txt) = when {
-            mode == 0 -> planAuto(engine.meterShot(), engine.hist, l)
+            mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, biasHi)
             proCenter == 0 -> planShutter(engine.meterShot(), proFrames, proStep, l, "AE")
             else -> planShutter(proShot(), proFrames, proStep, l, "Rana manual")
         }

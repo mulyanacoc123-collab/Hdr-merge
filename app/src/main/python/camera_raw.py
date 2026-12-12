@@ -124,6 +124,20 @@ def _stats(a, m, bl):
     return ' ; '.join(s)
 
 
+def noise_corr(a, bl):
+    """korelasi derau antar piksel bertetangga (bidang G1, tile datar). ~0 = derau murni sensor; > 0.15 = RAW sudah dihaluskan noise-reduction kamera"""
+    try:
+        p = a[0::2, 1::2].astype(np.float32) - bl[1]; h, w = p.shape; p = p[h // 4:3 * h // 4, w // 4:3 * w // 4]
+        mu = cv2.blur(p, (5, 5)); r = p - mu
+        g = np.hypot(cv2.Sobel(cv2.GaussianBlur(p, (0, 0), 2), cv2.CV_32F, 1, 0), cv2.Sobel(cv2.GaussianBlur(p, (0, 0), 2), cv2.CV_32F, 0, 1))
+        m = (g < np.percentile(g, 40)) & (mu > 8)
+        if m.sum() < 2000: return None
+        c = lambda dx, dy: float(np.mean((r * np.roll(np.roll(r, dx, 1), dy, 0))[m]) / max(float(np.mean((r * r)[m])), 1e-6))
+        return 0.5 * (c(1, 0) + c(0, 1)) + 0.05          # +0.05: koreksi bias blur 5x5 (derau putih memberi ~ -0.05)
+    except Exception:
+        return None
+
+
 def ingest(burst_dir, half=False):
     """semua frame .raw + .json di burst_dir -> burst_dir/dng/*.dng (nama memuat ISO; eksposur tetap diukur dari data).
     half: mosaik dirata-rata 2x2 (4x lebih cepat, noise lebih rendah, resolusi setengah)"""
@@ -139,7 +153,8 @@ def ingest(burst_dir, half=False):
         P('frame %d: %s | %dx%d | ISO %d %.2f ms (target EV %+.1f) | CFA %s black %s white %d | %.1fs' % (
             i + 1, rep[-1], a.shape[1], a.shape[0], int(m['iso']), m['exp_ns'] / 1e6, float(m.get('ev', 0)), CFA_NAMES.get(int(m.get('cfa', 0))),
             '/'.join('%.0f' % x for x in bl), int(m['white']), time.time() - t))
-        P('   ' + _stats(a, m, bl))
+        nc = noise_corr(a, bl)
+        P('   ' + _stats(a, m, bl) + ('' if nc is None else ' | korelasi derau %.2f (NR kamera: %s)' % (nc, 'TERDETEKSI' if nc > 0.15 else 'tidak ada')))
         os.remove(rf)                                                        # hemat ruang: DNG sudah menyimpan datanya
     return out
 

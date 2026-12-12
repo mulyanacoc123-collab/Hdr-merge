@@ -96,7 +96,7 @@ fun CameraScreen(vm: MainVm) {
         Spacer(Modifier.height(56.dp))                              // ruang bar atas (digambar belakangan, lihat bawah)
 
         // ---- viewfinder 3:4
-        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f)) {
+        Box(Modifier.fillMaxWidth(if (cam.mode == 1) 0.76f else 1f).aspectRatio(3f / 4f).align(Alignment.CenterHorizontally)) {      // Pro: viewfinder lebih kecil agar panel muat
             if (granted) AndroidView(factory = { c ->
                 GLSurfaceView(c).apply {
                     setEGLContextClientVersion(3)
@@ -128,7 +128,8 @@ fun CameraScreen(vm: MainVm) {
                 modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(top = 28.dp).background(Color(0xAA000000)).padding(6.dp).clickable { showLog = false })
         }
 
-        // ---- preset
+        // ---- area tengah: dapat digulir (preset, fokus/EV, panel Pro). Mode dan rana di bawahnya TETAP di layar.
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             vm.allPresets.forEachIndexed { i, p ->
                 val on = i == cam.presetIdx
@@ -140,7 +141,7 @@ fun CameraScreen(vm: MainVm) {
 
         FocusEvRow(cam)
         if (cam.mode == 1) ProPanel(cam)
-        Spacer(Modifier.weight(1f))
+        }
 
         // ---- mode
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
@@ -200,7 +201,7 @@ private fun FocusEvRow(cam: CamCtl) {
             Column(Modifier.weight(1f)) {
                 Text(when (cam.focusMode) { 1 -> "Fokus manual: " + (if (cam.focusVal < 0.2f) "∞" else "%.0f cm".format(100f / cam.focusVal)); 2 -> "Fokus terkunci (ketuk gambar untuk pindah)"; else -> "Fokus otomatis (ketuk objek untuk fokus)" },
                     color = Dim, fontSize = 10.sp)
-                Slider(cam.focusVal.coerceIn(0f, l.minFocus), { cam.setFocus(it) }, valueRange = 0f..l.minFocus)
+                Slider(cam.focusVal.coerceIn(0f, l.minFocus), { cam.setFocus(it) }, valueRange = 0f..l.minFocus, onValueChangeFinished = { cam.logFocus() })
             }
         } else Text("Lensa fokus tetap", color = Dim, fontSize = 11.sp, modifier = Modifier.weight(1f))
         if (l.aeMax > 0 && (cam.mode == 0 || cam.proCenter == 0)) Column(Modifier.weight(1f)) {
@@ -230,7 +231,7 @@ private fun ProPanel(cam: CamCtl) {
             val isoLo = lg(l.isoMin.toFloat()); val isoHi = lg(l.isoMax.toFloat())
             Text("ISO ${cam.iso.roundToInt()} (tetap)", color = Color.White, fontSize = 12.sp)
             Slider(lg(cam.iso).coerceIn(isoLo, isoHi), { cam.setPro(isoV = exp(it.toDouble()).toFloat()) }, valueRange = isoLo..isoHi)
-            val eLo = lg(maxOf(l.expMin, 125_000L).toFloat()); val eHi = lg(minOf(l.expMax, 1_000_000_000L).toFloat())
+            val eLo = lg(maxOf(l.expMin, 125_000L).toFloat()); val eHi = lg(l.expMax.toFloat())                                         // sampai batas HAL (UW: 32 detik)
             Text("Rana tengah ${expStr(cam.expNs.toLong())}", color = Color.White, fontSize = 12.sp)
             Slider(lg(cam.expNs).coerceIn(eLo, eHi), { cam.setPro(exp = exp(it.toDouble()).toFloat()) }, valueRange = eLo..eHi)
         } else Text("Titik tengah = eksposur AE saat ini (${cam.meter}); ISO tetap, rana bergerak", color = Dim, fontSize = 11.sp)
@@ -252,6 +253,8 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         .verticalScroll(rememberScrollState()).padding(12.dp)) {
         @Composable fun Opt(label: String, v: Boolean, set: (Boolean) -> Unit) =
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(v, set); Text(label, color = Color.White, fontSize = 13.sp) }
+        Opt("Noise reduction & edge dari kamera saat memotret (MATI = lebih tajam, NR dikerjakan saat merge)", cam.nrOn) { cam.setNr(it) }
+        Opt("Bracket FOTO ke tengah + sorotan (tidak mengejar bayangan berisik)", cam.biasHi) { cam.biasHi = it }
         Opt("Bunyi tit tiap frame tertangkap (jangan gerak sampai nada panjang)", cam.sound) { cam.sound = it }
         Opt("Pratinjau preset di viewfinder (warna & kurva saja)", cam.lutOn) { cam.lutOn = it }
         Opt("Hasil cepat (setengah resolusi)", cam.half) { cam.half = it }
