@@ -58,21 +58,72 @@ class FuncRunner(Runner):
     def run(self, t): return self.fn(t)
 
 
+def _pb(b):
+    """pembaca protobuf minimal (tanpa paket onnx): hasilkan (nomor field, nilai)"""
+    i, n = 0, len(b)
+    def var(i):
+        v = s = 0
+        while True:
+            c = b[i]; i += 1; v |= (c & 127) << s; s += 7
+            if c < 128: return v, i
+    while i < n:
+        k, i = var(i); f, w = k >> 3, k & 7
+        if w == 0: v, i = var(i)
+        elif w == 2: ln, i = var(i); v = b[i:i + ln]; i += ln
+        elif w == 5: v = b[i:i + 4]; i += 4
+        elif w == 1: v = b[i:i + 8]; i += 8
+        else: raise ValueError('bukan berkas ONNX')
+        yield f, v
+
+
+def inspect(path):
+    """periksa .onnx sebelum dimuat: versi IR, berkas bobot eksternal yang dibutuhkan dan yang hilang. JSON."""
+    try:
+        b = memoryview(open(path, 'rb').read()); ir = None; ext = set()
+        for f, v in _pb(b):
+            if f == 1 and isinstance(v, int): ir = v
+            if f != 7: continue
+            for g, t in _pb(v):
+                if g != 5: continue                                     # initializer
+                for h, e in _pb(t):
+                    if h == 13:                                         # external_data {key, value}
+                        d = {a: bytes(c) for a, c in _pb(e)}
+                        if d.get(1) == b'location': ext.add(d.get(2, b'').decode())
+        if ir is None: raise ValueError('bukan berkas ONNX')
+        base = os.path.dirname(path)
+        miss = sorted(x for x in ext if not os.path.exists(os.path.join(base, x)))
+        return json.dumps(dict(ok=True, ir=ir, external=sorted(ext), missing=miss))
+    except Exception as e:
+        return json.dumps(dict(ok=False, error='berkas ONNX tidak terbaca (%s)' % str(e)[:120]))
+
+
+def run_channels(t, channels, fn):
+    """tile RGB (sRGB 0..1) untuk model 3 kanal atau 1 kanal (grayscale). Grayscale: hanya luma yang diganti, warna dipertahankan."""
+    if channels == 3: return fn(t)
+    y = (t[..., 0] * 0.299 + t[..., 1] * 0.587 + t[..., 2] * 0.114)[..., None].astype(np.float32)
+    return t + (fn(np.ascontiguousarray(y)) - y)
+
+
 class OrtRunner(Runner):
     """onnxruntime Python (hanya untuk uji di PC; di HP dipakai JavaRunner)"""
     def __init__(self, path, tile=128, overlap=16, residual=False, scale255=False):
         import onnxruntime as ort
         self.s = ort.InferenceSession(path, providers=['CPUExecutionProvider']); i = self.s.get_inputs()[0]
-        sh = i.shape; self.nchw = (len(sh) == 4 and sh[1] == 3); self.inn = i.name
+        sh = i.shape
+        if len(sh) != 4: raise RuntimeError('bukan model gambar: input %s %s' % (i.name, sh))
+        self.nchw = sh[1] in (1, 3); self.inn = i.name; self.ch = sh[1] if self.nchw else sh[3]; self.u8 = i.type == 'tensor(uint8)'
         sp = [d for d in (sh[2:4] if self.nchw else sh[1:3]) if isinstance(d, int)]
         self.tile = sp[0] if len(sp) == 2 else tile; self.overlap, self.residual, self.scale255, self.name = overlap, residual, scale255, os.path.basename(path)
 
-    def run(self, t):
-        m = 255.0 if self.scale255 else 1.0; a = (t * m).astype(np.float32)
+    def _raw(self, t):
+        m = 255.0 if (self.scale255 or self.u8) else 1.0
+        a = np.clip(np.rint(t * m), 0, 255).astype(np.uint8) if self.u8 else (t * m).astype(np.float32)
         a = a.transpose(2, 0, 1)[None] if self.nchw else a[None]
         o = self.s.run(None, {self.inn: a})[0]
-        o = (o[0].transpose(1, 2, 0) if self.nchw else o[0]) / m
+        o = (o[0].transpose(1, 2, 0) if self.nchw else o[0]).astype(np.float32) / m
         return (t - o) if self.residual else o
+
+    def run(self, t): return run_channels(t, self.ch, self._raw)
 
 
 class JavaRunner(Runner):
@@ -85,13 +136,15 @@ class JavaRunner(Runner):
         r = str(self.J.load(cfg['model'], bool(cfg.get('nnapi', False)), bool(cfg.get('residual', False)), bool(cfg.get('scale255', False)), int(cfg.get('tile', 0))))
         if not r.startswith('OK'): raise RuntimeError(r)
         self.info = r; kv = dict(x.split('=', 1) for x in r.split('|')[1:] if '=' in x)
-        self.tile = int(kv.get('tile', 256)); self.overlap = int(cfg.get('overlap', max(16, self.tile // 8))); self.name = os.path.basename(cfg['model'])
+        self.ch = int(kv.get('ch', 3)); self.tile = int(kv.get('tile', 256)); self.overlap = int(cfg.get('overlap', max(16, self.tile // 8))); self.name = os.path.basename(cfg['model'])
 
-    def run(self, t):
-        h, w = t.shape[:2]; np.ascontiguousarray(t, dtype='<f4').tofile(self.fin)
+    def _raw(self, t):
+        h, w, c = t.shape; np.ascontiguousarray(t, dtype='<f4').tofile(self.fin)
         r = str(self.J.runFile(self.fin, self.fout, h, w))
         if r != 'OK': raise RuntimeError(r)
-        return np.fromfile(self.fout, dtype='<f4').reshape(h, w, 3)
+        return np.fromfile(self.fout, dtype='<f4').reshape(h, w, c)
+
+    def run(self, t): return run_channels(t, self.ch, self._raw)
 
 
 def configure(cfg_path):

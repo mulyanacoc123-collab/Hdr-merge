@@ -179,6 +179,15 @@ def _ai_apply(x, p):
         P('AI gagal (%s): memakai pemrosesan deterministik' % (str(e)[:160],)); return x, False
 
 
+def nlm_h(u8):
+    """v25: kekuatan NLM mengikuti noise yang benar-benar ada (bidang datar), bukan tetapan: ISO tinggi butuh h lebih besar"""
+    f = u8.astype(np.float32); hp = f - cv2.GaussianBlur(f, (0, 0), 1.0)
+    v = cv2.boxFilter(hp * hp, -1, (9, 9))[::6, ::6]; m = f[::6, ::6]
+    v = v[(m > 4) & (m < 250)]
+    sig = float(np.sqrt(np.percentile(v, 30))) / 0.85 if v.size > 100 else 0.0
+    return float(np.clip(0.7 * sig, 3.0, 12.0))
+
+
 def denoise(x, p):
     """luma non-local-means in a variance-stabilised domain (dark areas only) + chroma smoothing. v23: AI (opsional) lebih dulu, NLM diperlemah"""
     if p.get('ai', 0) > 0.01:
@@ -187,7 +196,8 @@ def denoise(x, p):
     Y = np.clip(lum(x), 0, None).astype(np.float32)
     if p['denoise'] > 0.01:
         z = 2.0 * np.sqrt(Y * 960. + 0.375)
-        d8 = cv2.fastNlMeansDenoising(np.clip(z * 4.0, 0, 255).astype(np.uint8), None, h=3.0 * p['denoise'], templateWindowSize=5, searchWindowSize=15)
+        u8 = np.clip(z * 4.0, 0, 255).astype(np.uint8)
+        d8 = cv2.fastNlMeansDenoising(u8, None, h=p['denoise'] * nlm_h(u8), templateWindowSize=5, searchWindowSize=15)
         Yd = np.clip(((d8.astype(np.float32) / 8.0) ** 2 - 0.375) / 960., 0, None)
         w = 1 - sstep((Y - 0.6) / 0.5); Yn = Yd * w + Y * (1 - w)
     else:
@@ -313,7 +323,9 @@ def finish(e, p, G, H=None, sharpen=False):
         gd = np.clip(Y / 0.15, 0, 1); b1 = cv2.GaussianBlur(Y, (0, 0), 1.1); b2 = cv2.GaussianBlur(Y, (0, 0), 3.0)
         d1 = Y - b1; d2 = b1 - b2
         if tau is not None: d1 = core(d1, tau); d2 = core(d2, 0.6 * tau)
-        Y = np.clip(Y + gd * p['sharp'] * (0.9 * d1 + 0.35 * d2), 0, 1)                                    # edge sharpening, guarded in the dark, noise-cored
+        Ys = Y + gd * p['sharp'] * (0.9 * d1 + 0.35 * d2)                                                    # edge sharpening, guarded in the dark, noise-cored
+        k3 = np.ones((3, 3), np.uint8); lo = cv2.erode(Y, k3); hi = cv2.dilate(Y, k3); m3 = 0.12 * (hi - lo)
+        Y = np.clip(np.clip(Ys, lo - m3, hi + m3), 0, 1)                                                     # v25: anti-halo, tidak melampaui tetangga 3x3
     ycc[..., 0] = Y
     return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)                                                            # TIDAK dipotong: gamut mapping di pop()
 

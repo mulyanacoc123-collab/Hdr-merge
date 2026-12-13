@@ -75,6 +75,10 @@ def make_lut(params_json, out_path):
         return 'ERROR ' + traceback.format_exc()[-300:]
 
 
+def ai_inspect(path):
+    return ai_tiles.inspect(path)
+
+
 def ai_selftest(cfg_path, log_path):
     """muat model dari konfigurasi lalu jalankan satu tile uji; hasil 'OK|tile=..|ms=..|...' atau pesan galat"""
     import time, numpy as np

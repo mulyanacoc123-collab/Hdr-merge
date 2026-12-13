@@ -155,7 +155,7 @@ def ingest(burst_dir, half=False):
     g = fr[cidx][1].get('gains')
     if g: P('   gains kamera R %.3f B %.3f | dari neutral R %.3f B %.3f' % (2 * g[0] / (g[1] + g[2]), 2 * g[3] / (g[1] + g[2]), neutral[1] / neutral[0], neutral[1] / neutral[2]))
     mc = fr[cidx][1]; side = dict(antiveil=bool(mc.get('antiveil', True)), noise={})
-    if mc.get('lsc_applied'): side['lsc_note'] = 'RAW sudah dikoreksi oleh HAL'
+    if mc.get('lsc_applied'): side['lsc_note'] = 'RAW sudah dikoreksi oleh HAL'; side['lsc_done'] = True
     elif mc.get('lsc'): side['lsc'] = mc['lsc']
     else: side['lsc_note'] = 'dimatikan atau kamera tidak melaporkan peta'
     for i, (rf, m) in enumerate(fr):
@@ -165,6 +165,7 @@ def ingest(burst_dir, half=False):
         name = 'cam_%02d_iso%d_%dus%s.dng' % (i, int(m['iso']), int(m['exp_ns']) // 1000, '_ref' if i == cidx else '')
         write_dng(os.path.join(out, name), a, m, bl)
         ab = wave_a.noise_ab(m, bl, half)
+        if not ab: P('   SENSOR_NOISE_PROFILE %s' % ('tidak dilaporkan kamera' if not m.get('noise') else 'ditolak (di luar rentang wajar): %s' % m['noise']))
         if ab: side['noise'][name] = ab
         for x in rep[:-1]: P('   ' + x)
         P('frame %d: %s | %dx%d | ISO %d %.2f ms (target EV %+.1f) | CFA %s black %s white %d | %.1fs' % (

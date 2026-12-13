@@ -95,7 +95,7 @@ fun HdrApp(vm: MainVm = viewModel()) {
     val pickFramesGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { vm.onFramesPicked(it) }
     val pickOneGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { vm.onSinglePicked(it) }
     val pickPreset = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.importPreset(u) }
-    val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.aiPick(u) }
+    val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> vm.aiPick(us) }
     val note = vm.notice
     LaunchedEffect(note) { if (note != null) { delay(5000); if (vm.notice == note) vm.notice = null } }
 
@@ -293,7 +293,7 @@ private fun AiPanel(vm: MainVm, onPickModel: () -> Unit) {
     val on = (vm.vals["ai"] ?: 0f) > 0f
     Text(vm.aiStatus, fontSize = 12.sp)
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(onPickModel) { Text("Pilih model .onnx") }
+        OutlinedButton(onPickModel, enabled = !vm.aiBusy) { Text("Pilih model (.onnx + .data / .zip)") }
         OutlinedButton({ vm.aiUseTestModel() }) { Text("Model uji") }
         OutlinedButton({ vm.aiSelfTest() }, enabled = !vm.aiBusy && vm.aiModel.isNotEmpty()) { Text(if (vm.aiBusy) "Memuat…" else "Muat & uji") }
     }

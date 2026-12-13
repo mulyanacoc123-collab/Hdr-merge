@@ -215,18 +215,69 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         aiStatus = "Pengaturan model berubah: tekan \"Muat & uji\" untuk memastikan"
     }
 
-    /** salin berkas .onnx pilihan pengguna ke penyimpanan aplikasi */
-    fun aiPick(uri: Uri) {
+    /**
+     * Salin model pilihan pengguna ke files/ai/models. Boleh: .zip (mis. unduhan Qualcomm AI Hub), atau .onnx + .data dipilih
+     * sekaligus, atau .data menyusul sendirian. Nama berkas dipertahankan karena .onnx merujuk .data lewat namanya.
+     */
+    fun aiPick(uris: List<Uri>) {
+        if (uris.isEmpty() || aiBusy) return
+        aiBusy = true; aiStatus = "Menyalin model…"
         viewModelScope.launch {
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dst = File(File(aiDir(), "models").apply { mkdirs() }, nameOf(uri).replace(Regex("[^A-Za-z0-9._-]+"), "_").ifEmpty { "model.onnx" })
-                    app.contentResolver.openInputStream(uri)!!.use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
-                    check(dst.length() in 1..400_000_000L) { "ukuran model tidak wajar: ${dst.length()} byte" }
-                    dst.absolutePath
+                    val dir = File(aiDir(), "models").apply { mkdirs() }
+                    val picked = uris.map { it to nameOf(it).substringAfterLast('/') }
+                    val isModel = picked.any { it.second.endsWith(".onnx", true) || it.second.endsWith(".zip", true) }
+                    // model baru: buang sisa model lama (nama .data sering sama, bobot lama tidak boleh terpakai)
+                    if (isModel) (dir.listFiles() ?: emptyArray()).forEach { it.delete() }
+                    var total = 0L
+                    fun put(name: String, input: java.io.InputStream) {
+                        val dst = File(dir, name)
+                        dst.outputStream().use { o ->
+                            val buf = ByteArray(1 shl 16)
+                            while (true) {
+                                val k = input.read(buf); if (k < 0) break
+                                total += k; check(total <= 600_000_000L) { "model terlalu besar (> 600 MB)" }
+                                o.write(buf, 0, k)
+                            }
+                        }
+                    }
+                    for ((uri, name) in picked) {
+                        app.contentResolver.openInputStream(uri)!!.use { input ->
+                            if (name.endsWith(".zip", true)) {
+                                val z = java.util.zip.ZipInputStream(input)
+                                while (true) {
+                                    val en = z.nextEntry ?: break
+                                    val base = en.name.substringAfterLast('/')
+                                    if (!en.isDirectory && base.isNotEmpty() && !base.startsWith(".") && !base.endsWith(".json")) put(base, z)
+                                }
+                            } else if (name.isNotEmpty() && !name.startsWith(".")) put(name, input)
+                            Unit
+                        }
+                    }
+                    val models = (dir.listFiles() ?: emptyArray()).filter { it.name.endsWith(".onnx", true) }
+                    check(models.isNotEmpty()) { "tidak ada berkas .onnx (pilih .onnx, bersama .data bila ada, atau zip-nya)" }
+                    check(models.size == 1) { "ada ${models.size} berkas .onnx: pilih satu model saja" }
+                    models[0].absolutePath
                 }
             }
-            r.onSuccess { aiModel = it; aiSave(); aiStatus = "Model dipilih: ${File(it).name}. Tekan \"Muat & uji\"." }.onFailure { aiStatus = "Gagal menyalin model: ${it.message}" }
+            r.onSuccess { path ->
+                aiModel = path; aiSave()
+                val info = withContext(pyDispatcher) {
+                    runCatching { JSONObject(Python.getInstance().getModule("pipeline").callAttr("ai_inspect", path).toString()) }.getOrNull()
+                }
+                val missing = info?.optJSONArray("missing")
+                aiStatus = when {
+                    info == null -> "Model disalin: ${File(path).name}. Tekan \"Muat & uji\"."
+                    !info.optBoolean("ok") -> "Gagal: ${info.optString("error")}"
+                    missing != null && missing.length() > 0 ->
+                        "Berkas bobot BELUM ADA: " + (0 until missing.length()).joinToString { missing.getString(it) } +
+                        ". Tekan \"Pilih model\" lalu pilih .onnx dan .data sekaligus (atau zip-nya, atau pilih .data itu saja)."
+                    else -> "Model dipilih: ${File(path).name}" +
+                        (if ((info.optJSONArray("external")?.length() ?: 0) > 0) " + berkas bobot" else "") + ". Tekan \"Muat & uji\"."
+                }
+            }.onFailure { aiStatus = "Gagal menyalin model: ${it.message}" }
+            aiBusy = false
         }
     }
 
