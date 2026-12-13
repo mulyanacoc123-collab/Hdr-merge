@@ -143,11 +143,12 @@ def ingest(burst_dir, half=False):
     half: mosaik dirata-rata 2x2 (4x lebih cepat, noise lebih rendah, resolusi setengah)"""
     out = os.path.join(burst_dir, 'dng'); os.makedirs(out, exist_ok=True)
     fr = _metas(burst_dir); assert len(fr) >= 2, 'burst butuh minimal 2 frame (ada %d)' % len(fr)
+    cidx = int(np.argmin([abs(float(m.get('ev', 0))) for _, m in fr]))                     # frame dengan EV target paling dekat 0 = pusat (eksposur aktif)
     for i, (rf, m) in enumerate(fr):
         t = time.time(); rep = []
         a, bl = to_rggb(unpack(rf, m, rep), m)
         if half: a = bin2(a, int(m['white']))
-        name = 'cam_%02d_iso%d_%dus.dng' % (i, int(m['iso']), int(m['exp_ns']) // 1000)
+        name = 'cam_%02d_iso%d_%dus%s.dng' % (i, int(m['iso']), int(m['exp_ns']) // 1000, '_ref' if i == cidx else '')
         write_dng(os.path.join(out, name), a, m, bl)
         for x in rep[:-1]: P('   ' + x)
         P('frame %d: %s | %dx%d | ISO %d %.2f ms (target EV %+.1f) | CFA %s black %s white %d | %.1fs' % (
@@ -167,7 +168,8 @@ def clean_tmp():
     if n: P('dibersihkan: %d folder sementara lama' % n)
 
 
-def process(burst_dir, out_dng, out_jpg, js, scale=1.0):
+def process(burst_dir, out_dng, out_jpg, js, scale=1.0, ai_cfg=''):
+    import ai_tiles; ai_tiles.configure(ai_cfg)
     t0 = time.time(); clean_tmp(); half = scale < 0.99
     fd = ingest(burst_dir, half); P('ingest selesai %.1fs%s' % (time.time() - t0, ' (setengah resolusi)' if half else ''))
     t1 = time.time(); hdr_merge.merge(fd, out_dng); P('merge selesai %.1fs' % (time.time() - t1))

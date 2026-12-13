@@ -44,7 +44,9 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("rng_area", "Area kompresi rentang (kiri = hanya bayangan, tengah = semua, kanan = hanya sorotan / bayangan terlindungi)", -1f, 1f, 0f),
         Spec("shadows", "Bayangan (angkat / turunkan)", -2f, 5f, 0f),
         Spec("highlights", "Highlight (tekan / angkat)", -2f, 5f, 0f),
+        Spec("ev", "EV pusat (dari kamera: kecerahan mengikuti eksposur yang dipilih saat memotret)", -3f, 3f, 0f),
         Spec("shlim", "Batas angkat bayangan (stop; kanan = tanpa batas)", 0.5f, 8f, 2.5f),
+        Spec("nvis", "Angkat bayangan alami: hanya sejauh noise belum terlihat (0 = mati)", 0f, 0.08f, 0.02f),
         Spec("midtone", "Midtone", -1f, 1.5f, 0f),
         Spec("contrast", "Kontras", -1.5f, 1.5f, 0f),
         Spec("blackpt", "Titik hitam (kiri = pudar)", -1f, 2f, 0f),
@@ -107,7 +109,9 @@ val WHEEL_SPECS: List<Spec> = WHEELS.flatMap { (r, n) -> listOf(
     Spec("cg${r}_l", "$n: luminance", -1f, 1f, 0f), Spec("cg${r}_x", "$n: saturasi", -1f, 1f, 0f)) } +
     listOf(Spec("cg_blend", "Blending", 0f, 1f, 0.5f), Spec("cg_bal", "Balance", -1f, 1f, 0f))
 
-val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS + WHEEL_SPECS).associateBy { it.key }
+val AI_SPECS: List<Spec> = listOf(Spec("ai", "Kekuatan AI restorasi offline (0 = mati)", 0f, 1f, 0f))
+
+val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS + WHEEL_SPECS + AI_SPECS).associateBy { it.key }
 val DEFAULT_VALS: Map<String, Float> = SPEC_BY_KEY.mapValues { it.value.def }
 
 /** Studio mulai dari "Netral" (semua slider di nilai netral); "Default" = preset awal yang dulu otomatis terpasang. Nilai preset = tebakan terarah, belum dikalibrasi */
@@ -185,6 +189,74 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     fun presetVals(i: Int): Map<String, Float> = DEFAULT_VALS + (allPresets.getOrNull(i)?.values ?: emptyMap())
 
+    // ---- AI restorasi offline (ONNX Runtime di perangkat; Python membagi gambar jadi tile). Model tidak disertakan: pilih berkas .onnx sendiri.
+    var aiModel by mutableStateOf("")
+    var aiNnapi by mutableStateOf(false)
+    var aiResidual by mutableStateOf(false)
+    var aiScale255 by mutableStateOf(false)
+    var aiStatus by mutableStateOf("Model AI belum dipilih. Tanpa model, pemrosesan deterministik (NLM / guided) tetap dipakai.")
+    var aiBusy by mutableStateOf(false)
+    private fun aiDir() = File(app.filesDir, "ai").apply { mkdirs() }
+    fun aiCfgPath(): String = File(aiDir(), "config.json").absolutePath
+
+    private fun aiSave() {
+        runCatching { File(aiCfgPath()).writeText(JSONObject().apply { put("model", aiModel); put("nnapi", aiNnapi); put("residual", aiResidual); put("scale255", aiScale255) }.toString()) }
+    }
+
+    private fun aiLoadCfg() {
+        runCatching {
+            val o = JSONObject(File(aiCfgPath()).readText()); aiModel = o.optString("model"); aiNnapi = o.optBoolean("nnapi"); aiResidual = o.optBoolean("residual"); aiScale255 = o.optBoolean("scale255")
+            if (aiModel.isNotEmpty() && File(aiModel).exists()) aiStatus = "Model: ${File(aiModel).name} (tekan \"Muat & uji\")"
+        }
+    }
+
+    fun aiSetFlags(nnapi: Boolean = aiNnapi, residual: Boolean = aiResidual, scale255: Boolean = aiScale255) {
+        aiNnapi = nnapi; aiResidual = residual; aiScale255 = scale255; aiSave()
+        aiStatus = "Pengaturan model berubah: tekan \"Muat & uji\" untuk memastikan"
+    }
+
+    /** salin berkas .onnx pilihan pengguna ke penyimpanan aplikasi */
+    fun aiPick(uri: Uri) {
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dst = File(File(aiDir(), "models").apply { mkdirs() }, nameOf(uri).replace(Regex("[^A-Za-z0-9._-]+"), "_").ifEmpty { "model.onnx" })
+                    app.contentResolver.openInputStream(uri)!!.use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
+                    check(dst.length() in 1..400_000_000L) { "ukuran model tidak wajar: ${dst.length()} byte" }
+                    dst.absolutePath
+                }
+            }
+            r.onSuccess { aiModel = it; aiSave(); aiStatus = "Model dipilih: ${File(it).name}. Tekan \"Muat & uji\"." }.onFailure { aiStatus = "Gagal menyalin model: ${it.message}" }
+        }
+    }
+
+    /** model uji bawaan (hanya memburamkan sedikit): untuk memastikan rantai tile + ONNX Runtime bekerja di HP ini */
+    fun aiUseTestModel() {
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dst = File(File(aiDir(), "models").apply { mkdirs() }, "test_blur.onnx")
+                    app.assets.open("models/test_blur.onnx").use { i -> dst.outputStream().use { o -> i.copyTo(o) } }; dst.absolutePath
+                }
+            }
+            r.onSuccess { aiModel = it; aiResidual = false; aiScale255 = false; aiSave(); aiStatus = "Model uji dipilih (bukan model AI sungguhan). Tekan \"Muat & uji\"." }.onFailure { aiStatus = "Gagal: ${it.message}" }
+        }
+    }
+
+    fun aiSelfTest() {
+        if (aiBusy || aiModel.isEmpty()) { if (aiModel.isEmpty()) aiStatus = "Pilih model dulu"; return }
+        aiBusy = true; aiStatus = "Memuat model…"
+        val lf = File(app.cacheDir, "ai_test.txt").apply { writeText("") }
+        viewModelScope.launch {
+            val r = withContext(pyDispatcher) {
+                runCatching { Python.getInstance().getModule("pipeline").callAttr("ai_selftest", aiCfgPath(), lf.absolutePath).toString() }.getOrElse { "GAGAL: $it" }
+            }
+            aiStatus = r.replace("|", " · "); aiBusy = false
+        }
+    }
+
+    init { aiLoadCfg() }                                       // setelah semua properti AI dideklarasikan
+
     // kamera (v15)
     var cameraOn by mutableStateOf(false)
     val cam = CamCtl(this, app)
@@ -203,7 +275,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         val lf = logFile().apply { writeText("") }
         viewModelScope.launch {
             val r = withContext(pyDispatcher) {
-                runCatching { Python.getInstance().getModule("pipeline").callAttr("studio_open", f.absolutePath, lf.absolutePath).toString() }.getOrElse { "ERROR $it" }
+                runCatching { Python.getInstance().getModule("pipeline").callAttr("studio_open", f.absolutePath, lf.absolutePath, 1.0, aiCfgPath()).toString() }.getOrElse { "ERROR $it" }
             }
             log = runCatching { lf.readText() }.getOrDefault("")
             running = false
@@ -273,7 +345,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         }
         val wantStudio = mode == 1 || saveJpg
         if (wantStudio) {
-            val r = m.callAttr("studio_open", dng.absolutePath, lf.absolutePath).toString()
+            val r = m.callAttr("studio_open", dng.absolutePath, lf.absolutePath, 1.0, aiCfgPath()).toString()
             check(r == "OK") { "gagal membuka DNG untuk studio, lihat log" }
         }
         dir.deleteRecursively()                                      // the DNG now lives in Python's memory

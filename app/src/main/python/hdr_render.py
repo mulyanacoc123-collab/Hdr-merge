@@ -22,7 +22,7 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
-                prot=0.85, prot_th=0.3, shlim=2.5, nprot=3.0, nmag=1.5,
+                prot=0.85, prot_th=0.3, shlim=2.5, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
                 rng_area=0.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
     for _c, _v in (('h', 0.0), ('s', 0.0), ('l', 0.0), ('x', 0.0)): DEFAULTS['cg%s_%s' % (_r, _c)] = _v
@@ -145,8 +145,31 @@ def cam_to_lin(cam, p, off=(0, 0), full=None):
     return np.maximum(Y + k * (lin - Y), 0).astype(np.float32)
 
 
+def _ai_apply(x, p):
+    """v23: restorasi AI offline (tile) bila model dimuat; gagal -> kembali (x, False) dan pipeline deterministik berjalan"""
+    try:
+        import ai_tiles as A, time
+        r = A.ensure()
+        if r is None: return x, False
+        ys = np.clip(lum(x[::8, ::8]), 1e-6, None); sc = float(0.2 / max(float(np.median(ys)), 1e-5))        # eksposur dinormalkan seperti gambar tampil, agar sesuai domain latihan model
+        t0 = time.time()
+        y = A.restore(x, r, p['ai'], to_model=lambda t: A.enc(np.clip(t * sc, 0, 1)), from_model=lambda e: A.dec(e) / sc,
+                      progress=lambda d, n: P('AI: tile %d/%d' % (d, n)))
+        hi = sstep((np.max(x * sc, -1) - 0.85) / 0.15)[..., None]                                            # sorotan > 1 tidak dilihat model: pertahankan aslinya
+        y = y * (1 - hi) + x * hi
+        P('AI restorasi: %.1f s, model %s, kekuatan %.2f, tile %d' % (time.time() - t0, r.name, p['ai'], r.tile))
+        return y.astype(np.float32), True
+    except Exception as e:
+        try: A.STATE['err'] = str(e)[:200]; A.STATE['runner'] = None
+        except Exception: pass
+        P('AI gagal (%s): memakai pemrosesan deterministik' % (str(e)[:160],)); return x, False
+
+
 def denoise(x, p):
-    """luma non-local-means in a variance-stabilised domain (dark areas only) + chroma smoothing"""
+    """luma non-local-means in a variance-stabilised domain (dark areas only) + chroma smoothing. v23: AI (opsional) lebih dulu, NLM diperlemah"""
+    if p.get('ai', 0) > 0.01:
+        x, used = _ai_apply(x, p)
+        if used: p = dict(p, denoise=p['denoise'] * (1 - 0.7 * min(p['ai'], 1.0)))
     Y = np.clip(lum(x), 0, None).astype(np.float32)
     if p['denoise'] > 0.01:
         z = 2.0 * np.sqrt(Y * 960. + 0.375)
@@ -189,11 +212,19 @@ def tonemap(x, p, G, r=None):
     if 'norm' not in G:                                                       # exposure normalisation measured WITHOUT the shadows/highlights sliders
         G['norm'] = 0.75 / float(np.percentile(np.power(2.0, base2 + dg * det)[::4, ::4], 90))
     base2 = base2 + p['shadows'] * sstep((piv - base + 1.0) / 3.0) - p['highlights'] * sstep((base - piv + 1.0) / 3.0)
-    gk = G['norm'] * p['key'] / DEFAULTS['key']
+    gk = G['norm'] * p['key'] / DEFAULTS['key'] * 2.0 ** p['ev']            # ev = kompensasi EV pusat dari kamera (kecerahan mengikuti eksposur yang dipilih)
     Yo = np.power(2.0, base2 + dg * det) * gk
-    if p['shlim'] < 7.5:                                                    # v19: batas angkat bayangan (stop): bagian gelap tidak dinaikkan melebihi ini; sisanya dikerjakan di editor
-        gm = 2.0 ** p['shlim']; Yr = Y * gk; gr = Yo / np.maximum(Yr, 1e-9)
-        Yo = Yr * gr / np.power(1 + np.power(gr / gm, 4.0), 0.25)           # soft-min: gain <= gm
+    gm = 2.0 ** p['shlim'] if p['shlim'] < 7.5 else None
+    use_nz = p['nvis'] > 0 and 'nz' in _S
+    if gm is not None or use_nz:                                           # v19/v23: angkat bayangan dibatasi (a) tetapan stop, (b) hanya sejauh noise belum terlihat (lift alami dari frame terang hasil merge)
+        Yr = Y * gk; gr = Yo / np.maximum(Yr, 1e-9)
+        gmp = np.full(Y.shape, gm if gm is not None else 1e6, np.float32)
+        if use_nz:
+            cen, sg, nmax = _S['nz']; s_ = max(nmax / float(max(Y.shape)), 1.0)           # noise putih turun seiring pengecilan gambar (INTER_AREA)
+            Yu = np.power(2.0, base) / G['s']                                             # terang lokal pada domain tabel noise
+            sig = np.interp(Yu, cen, sg) / s_ * G['s'] * gk                              # sd noise pada domain keluaran untuk gain 1
+            gmp = np.minimum(gmp, np.maximum(p['nvis'] / np.maximum(sig, 1e-9), 1.0))
+        Yo = Yr * gr / np.power(1 + np.power(gr / gmp, 4.0), 0.25)
     yl = Yo * (1 + Yo / 9.0) / (1 + Yo)
     ratio = x / Y[..., None]; ratio = 1 + (ratio - 1) * 1.12
     return np.clip(enc_s(ratio * yl[..., None]), -0.5, 1.5)                  # tidak dipotong ke 0..1: gamut mapping di akhir (pop)
@@ -397,6 +428,11 @@ def open_dng(path, scale=1.0):
     if scale < 0.999: cam = cv2.resize(cam, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)       # kamera: "hasil cepat" setengah resolusi
     sc = PROXY / max(cam.shape[:2])
     _GC.clear(); _S.clear(); _S.update(cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
+    try:                                                                                # v23: tabel noise pada resolusi asli (σ vs terang), dipakai batas angkat bayangan yang sadar noise
+        h_, w_ = cam.shape[:2]; cy, cx = h_ // 2, w_ // 2; crop = cam[max(cy - 640, 0):cy + 640, max(cx - 640, 0):cx + 640]
+        yl = np.clip(lum(cam_to_lin(crop, DEFAULTS)), 0, None).astype(np.float32); cen, sg = noise_floor(yl / max(float(np.percentile(yl, 99.5)), 1e-6))
+        top = max(float(np.percentile(yl, 99.5)), 1e-6); _S['nz'] = (cen * top, sg * top, float(max(cam.shape[:2])))
+    except Exception as e_: P('tabel noise gagal: %r' % (e_,))
     P('studio: %dx%d px loaded, preview %dx%d' % (cam.shape[1], cam.shape[0], _S['proxy'].shape[1], _S['proxy'].shape[0]))
     d = cam[::8, ::8]; mx = d.max(-1)
     P('diag: opencv %s numpy %s | max-kanal p1 %.5f p50 %.4f p99 %.3f maks %.1f | piksel < 0.002: %.0f%%' % (cv2.__version__, np.__version__, np.percentile(mx, 1), np.percentile(mx, 50), np.percentile(mx, 99), mx.max(), 100 * float((mx < 0.002).mean())))
@@ -466,7 +502,7 @@ def make_lut(js, out, n=33):
     g = np.linspace(0, 1, n, dtype=np.float32); B, Gg, R = np.meshgrid(g, g, g, indexing='ij')
     e = np.ascontiguousarray(np.stack([R, Gg, B], -1).reshape(n * n, n, 3))
     lin = dec_s(e) * np.array([2 ** (0.45 * p['temp']), 2 ** (-0.3 * p['tint']), 2 ** (-0.45 * p['temp'])], np.float32)
-    lin = lin * (p['key'] / DEFAULTS['key'])
+    lin = lin * (p['key'] / DEFAULTS['key']) * 2.0 ** p['ev']
     Y = np.maximum(lum(lin), 1e-5); L = np.log2(Y); piv = np.log2(0.18)
     cf = (p['rng'] / DEFAULTS['rng']) ** 0.5; ar = float(np.clip(p['rng_area'], -1, 1))
     c_hi = 1 - (1.0 if ar >= 0 else 1 + ar) * (1 - cf); c_lo = 1 - (1.0 if ar <= 0 else 1 - ar) * (1 - cf)

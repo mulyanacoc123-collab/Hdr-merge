@@ -75,7 +75,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var evComp by mutableFloatStateOf(0f)                  // kompensasi EV (mode FOTO dan Pro-AE)
     var flashOn by mutableStateOf(false)
     var nrOn by mutableStateOf(false)                      // NR/edge kamera saat memotret
-    var biasHi by mutableStateOf(true)                     // bracket FOTO diarahkan ke tengah+sorotan
+    var brightEv by mutableFloatStateOf(2f)                // FOTO: frame terang maksimum relatif pusat (0 = tanpa frame lebih terang, 1, 2, 4 EV)
     var sound by mutableStateOf(true)                      // bunyi tit tiap frame tertangkap
     var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
     var total by mutableIntStateOf(0)
@@ -101,7 +101,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, biasHi) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
@@ -122,7 +122,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         half = prefs.getBoolean("half", false); keepDng = prefs.getBoolean("keepDng", false); toStudio = prefs.getBoolean("toStudio", false)
         mode = prefs.getInt("mode", 0); iso = prefs.getFloat("iso", 400f); expNs = prefs.getFloat("expNs", 33_000_000f)
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
-        lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); biasHi = prefs.getBoolean("biasHi", true)
+        lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); brightEv = prefs.getFloat("brightEv", 2f)
         engine.nrOn = nrOn
         val pn = prefs.getString("preset", "") ?: ""
         presetIdx = vm.allPresets.indexOfFirst { it.name == pn }.coerceAtLeast(0)
@@ -131,7 +131,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     private fun saveSettings() {
         prefs.edit().putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
-            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putBoolean("biasHi", biasHi).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
+            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
     }
 
@@ -286,12 +286,13 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val stamp = stampNow()
         val dir = File(app.filesDir, "camera/burst_$stamp")
         val (shots, txt) = when {
-            mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, biasHi)
+            mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, brightEv)
             proCenter == 0 -> planShutter(engine.meterShot(), proFrames, proStep, l, "AE")
             else -> planShutter(proShot(), proFrames, proStep, l, "Rana manual")
         }
         val pIdx = presetIdx
-        val params = JSONObject().apply { vm.presetVals(pIdx).forEach { (k, v) -> put(k, v.toDouble()) } }.toString()
+        val centerEv = if (mode == 1 && proCenter == 1) 0f else evComp                        // kecerahan hasil mengikuti eksposur pusat yang dipilih
+        val params = JSONObject().apply { vm.presetVals(pIdx).forEach { (k, v) -> put(k, v.toDouble()) }; put("ev", centerEv.toDouble()) }.toString()
         log("POTRET ${if (mode == 1) "PRO-" + (if (proCenter == 0) "AE" else "RANA") else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")
         log(txt)
         if (!l.manual) log("PERINGATAN: lensa tanpa kontrol manual -> semua frame memakai eksposur otomatis yang sama")
@@ -331,7 +332,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val r = withContext(vm.pyDispatcher) {
             runCatching {
                 Python.getInstance().getModule("pipeline").callAttr("cam_process", j.dir.absolutePath, dng.absolutePath, jpg.absolutePath,
-                    j.params, j.scale, lf.absolutePath).toString()
+                    j.params, j.scale, lf.absolutePath, vm.aiCfgPath()).toString()
             }.getOrElse { "ERROR $it" }
         }
         poller.cancel(); pump()

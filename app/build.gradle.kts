@@ -48,4 +48,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.7.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0")
     implementation("androidx.core:core-ktx:1.12.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")      // AI restorasi offline (ONNX Runtime; NNAPI opsional)
 }

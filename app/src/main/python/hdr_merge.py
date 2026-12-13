@@ -84,6 +84,9 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     # reference = brightest frame that is not (nearly) clipped; otherwise the darkest
     cand = [i for i in range(n) if clipfrac[i] < 0.005]
     ref = max(cand, key=lambda i: expo[i]) if cand else int(np.argmin(expo))
+    centers = [i for i, fn in enumerate(files) if '_ref' in os.path.basename(fn)]                  # v23: frame pusat (EV / rana / ISO yang dipilih pengguna) = acuan penyelarasan bila tidak clip
+    if centers and clipfrac[centers[0]] < 0.02: ref = centers[0]; P('acuan = frame PUSAT eksposur aktif')
+    elif centers: P('frame pusat terlalu clip (%.1f%%): acuan = frame terang terdekat yang tidak clip' % (100 * clipfrac[centers[0]]))
     P('reference frame:', os.path.basename(files[ref]))
 
     # ---------- pass 2: demosaic + align, spill to disk ----------

@@ -95,6 +95,7 @@ fun HdrApp(vm: MainVm = viewModel()) {
     val pickFramesGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { vm.onFramesPicked(it) }
     val pickOneGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { vm.onSinglePicked(it) }
     val pickPreset = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.importPreset(u) }
+    val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.aiPick(u) }
     val note = vm.notice
     LaunchedEffect(note) { if (note != null) { delay(5000); if (vm.notice == note) vm.notice = null } }
 
@@ -160,7 +161,7 @@ fun HdrApp(vm: MainVm = viewModel()) {
                         )
                     }
                     note?.let { Text("ℹ $it", color = MaterialTheme.colorScheme.primary) }
-                    if (vm.studioOn) StudioControls(vm) { pickPreset.launch(arrayOf("*/*")) }
+                    if (vm.studioOn) StudioControls(vm, { pickPreset.launch(arrayOf("*/*")) }, { pickModel.launch(arrayOf("*/*")) })
                     vm.saved.forEach { Text("✔ Tersimpan: $it") }
                 }
             }
@@ -213,7 +214,7 @@ private fun StudioPreview(vm: MainVm) {
 }
 
 @Composable
-private fun StudioControls(vm: MainVm, onImport: () -> Unit) {
+private fun StudioControls(vm: MainVm, onImport: () -> Unit, onPickModel: () -> Unit) {
     Text("Studio JPEG", style = MaterialTheme.typography.titleLarge)
 
     Text("Preset (★ = buatan sendiri)", style = MaterialTheme.typography.titleSmall)
@@ -256,6 +257,11 @@ private fun StudioControls(vm: MainVm, onImport: () -> Unit) {
     TextButton({ gradOpen = !gradOpen }) { Text((if (gradOpen) "▼ " else "▶ ") + "Color grading 3 arah (roda: bayangan / tengah / sorotan)") }
     if (gradOpen) GradingPanel(vm)
 
+    // AI restorasi offline
+    var aiOpen by remember { mutableStateOf(false) }
+    TextButton({ aiOpen = !aiOpen }) { Text((if (aiOpen) "▼ " else "▶ ") + "AI restorasi offline (denoise / sharpen, tanpa internet)" + if ((vm.vals["ai"] ?: 0f) > 0f) "  ● AKTIF" else "") }
+    if (aiOpen) AiPanel(vm, onPickModel)
+
     // color mixer
     var mixOpen by remember { mutableStateOf(false) }
     var band by remember { mutableIntStateOf(3) }
@@ -279,6 +285,26 @@ private fun StudioControls(vm: MainVm, onImport: () -> Unit) {
         Text(if (vm.saving) "Menyimpan JPEG…" else "Simpan JPEG")
     }
     if (vm.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+}
+
+/** model ONNX offline: pilih, muat & uji, ON/OFF dan kekuatan. Tanpa model / gagal -> pemrosesan deterministik */
+@Composable
+private fun AiPanel(vm: MainVm, onPickModel: () -> Unit) {
+    val on = (vm.vals["ai"] ?: 0f) > 0f
+    Text(vm.aiStatus, fontSize = 12.sp)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(onPickModel) { Text("Pilih model .onnx") }
+        OutlinedButton({ vm.aiUseTestModel() }) { Text("Model uji") }
+        OutlinedButton({ vm.aiSelfTest() }, enabled = !vm.aiBusy && vm.aiModel.isNotEmpty()) { Text(if (vm.aiBusy) "Memuat…" else "Muat & uji") }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(on, { vm.setVal("ai", if (it) (if ((vm.vals["ai"] ?: 0f) > 0f) vm.vals["ai"]!! else 1f) else 0f) }); Text("AI aktif (matikan = bandingkan dengan pemrosesan deterministik)", fontSize = 13.sp)
+    }
+    Knob("Kekuatan AI (campuran AI dan gambar asli)", vm.vals["ai"] ?: 0f, 0f..1f) { vm.setVal("ai", it) }
+    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(vm.aiNnapi, { vm.aiSetFlags(nnapi = it) }); Text("Percepat dengan NNAPI bila ada (gagal = CPU)", fontSize = 12.sp) }
+    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(vm.aiResidual, { vm.aiSetFlags(residual = it) }); Text("Model memprediksi residu derau (DnCNN-style)", fontSize = 12.sp) }
+    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(vm.aiScale255, { vm.aiSetFlags(scale255 = it) }); Text("Model memakai skala 0–255 (bukan 0–1)", fontSize = 12.sp) }
+    Text("AI hanya dijalankan pada Simpan JPEG, jendela 100%, dan hasil kamera (bukan di preview 900 px). Per tile 256 px; foto 7,7 MP bisa memakan beberapa menit di CPU.", fontSize = 11.sp)
 }
 
 /** tiga roda warna + kontrol di bawah roda terpilih (luminance, saturasi, reset) + blending dan balance */

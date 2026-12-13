@@ -382,17 +382,18 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
 }
 
 /** rencana bracket otomatis dari histogram viewfinder: 3-7 frame, langkah 2 EV, frame terpanjang diulang bila bayangan banyak */
-fun planAuto(base: Shot, hist: IntArray, l: LensInfo, biasHi: Boolean = true, handheldMaxNs: Long = 66_000_000L): Pair<List<Shot>, String> {
+fun planAuto(base: Shot, hist: IntArray, l: LensInfo, brightEv: Float = 2f, handheldMaxNs: Long = 66_000_000L): Pair<List<Shot>, String> {
     val tot = hist.sum().coerceAtLeast(1).toFloat()
     val hi = (250..255).sumOf { hist[it] } / tot
     val lo = (0..16).sumOf { hist[it] } / tot
-    // biasHi: HDR diarahkan ke tengah dan sorotan (warna kaya, sorotan aman); bayangan tidak dikejar dengan frame +2/+4 EV yang berisik
-    val evs = if (biasHi) mutableListOf(-2f, 0f, 1f) else mutableListOf(-2f, 0f, 2f)
+    // PUSAT = eksposur aktif (AE + kompensasi EV yang Anda atur): frame 0 EV persis itu, lalu frame lebih gelap DAN lebih terang di kedua sisinya.
+    // Bayangan dinaikkan secara alami lewat frame lebih terang (rana lebih lambat) dalam batas brightEv, bukan lewat angkat bayangan agresif di editor.
+    val evs = mutableListOf(-2f, 0f)
     if (hi > 0.03f) evs.add(0, -4f)
-    if (biasHi) { if (lo > 0.45f) evs.add(2f) }
-    else { if (lo > 0.20f) evs.add(4f); if (lo > 0.05f) evs.add(evs.last()); if (lo > 0.35f && evs.size < 7) evs.add(evs.last()) }
+    if (brightEv >= 1f) evs.add(if (brightEv >= 2f) 2f else 1f)
+    if (brightEv >= 4f && lo > 0.20f) evs.add(4f)
     val shots = evs.map { shotFor(base, it, l, handheldMaxNs) }
-    val txt = "sorotan clip %.1f%%, bayangan gelap %.1f%% -> %d frame: %s".format(100 * hi, 100 * lo, shots.size,
+    val txt = "pusat %s ISO %d | sorotan clip %.1f%%, gelap %.1f%% -> %d frame: %s".format(expStr(base.expNs), base.iso, 100 * hi, 100 * lo, shots.size,
         shots.joinToString { "%+.0f EV (ISO %d %s)".format(it.ev, it.iso, expStr(it.expNs)) })
     return shots to txt
 }
