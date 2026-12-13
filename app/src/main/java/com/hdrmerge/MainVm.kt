@@ -45,7 +45,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("shadows", "Bayangan (angkat / turunkan)", -2f, 5f, 0f),
         Spec("highlights", "Highlight (tekan / angkat)", -2f, 5f, 0f),
         Spec("ev", "EV pusat (dari kamera: kecerahan mengikuti eksposur yang dipilih saat memotret)", -3f, 3f, 0f),
-        Spec("shlim", "Batas angkat bayangan (stop; kanan = tanpa batas)", 0.5f, 8f, 2.5f),
+        Spec("shlim", "Batas angkat bayangan (stop; kanan = tanpa batas)", 0.5f, 8f, 2.0f),
         Spec("nvis", "Angkat bayangan alami: hanya sejauh noise belum terlihat (0 = mati)", 0f, 0.08f, 0.02f),
         Spec("midtone", "Midtone", -1f, 1.5f, 0f),
         Spec("contrast", "Kontras", -1.5f, 1.5f, 0f),

@@ -81,6 +81,8 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
     @Volatile var nrOn = false                  // noise reduction + edge enhancement dari kamera saat burst (bawaan MATI: NR dikerjakan saat merge/Studio)
     @Volatile var flashOn = false               // senter menyala terus selama viewfinder + burst (cahaya konsisten antar frame)
     private var afRegion: MeteringRectangle? = null
+    @Volatile var lscOn = true                  // v24: koreksi lens shading dari peta kamera
+    @Volatile var antiVeil = true               // v24: anti-kabut saat merge
 
     @Volatile var lastResult: TotalCaptureResult? = null; private set
     @Volatile var hist = IntArray(256); private set          // histogram luma viewfinder (YUV kecil) untuk rencana bracket
@@ -272,6 +274,8 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                     set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
                 }
                 if (flashOn && l.flash) set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                if ((chars!!.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES) ?: IntArray(0)).contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON))
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                 val nrWant = if (nrOn) CameraMetadata.NOISE_REDUCTION_MODE_FAST else CameraMetadata.NOISE_REDUCTION_MODE_OFF
                 if ((chars!!.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)).contains(nrWant)) set(CaptureRequest.NOISE_REDUCTION_MODE, nrWant)
                 val edgeWant = if (nrOn) CameraMetadata.EDGE_MODE_FAST else CameraMetadata.EDGE_MODE_OFF
@@ -330,6 +334,23 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
             put("aperture", (r.get(CaptureResult.LENS_APERTURE) ?: 0f).toDouble())
             put("orient", orient); put("make", Build.MANUFACTURER); put("model", Build.MODEL); put("camera", lens?.id ?: "")
             put("ts", r.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L)
+            // v24: data kalibrasi untuk Wave A
+            put("antiveil", antiVeil)
+            put("il1", il1); put("il2", il2)
+            fun mat(t: android.hardware.camera2.params.ColorSpaceTransform?, key: String) {
+                if (t != null) put(key, JSONArray((0 until 9).map { k -> t.getElement(k % 3, k / 3).toDouble() }))
+            }
+            mat(t1, "cm1"); mat(t2, "cm2")
+            mat(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1), "fm1"); mat(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2), "fm2")
+            r.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { g -> put("gains", JSONArray(listOf(g.red, g.greenEven, g.greenOdd, g.blue).map { it.toDouble() })) }
+            r.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { np -> put("noise", JSONArray(np.map { JSONArray(listOf(it.first.toDouble(), it.second.toDouble())) })) }
+            put("lsc_applied", c.get(CameraCharacteristics.SENSOR_INFO_LENS_SHADING_APPLIED) == true)
+            val map = r.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+            if (lscOn && map != null) {
+                val g = JSONArray()
+                for (row in 0 until map.rowCount) for (col in 0 until map.columnCount) for (ch in 0 until 4) g.put(map.getGainFactor(ch, col, row).toDouble())
+                put("lsc", JSONObject().put("cols", map.columnCount).put("rows", map.rowCount).put("g", g))
+            }
         }
     }
 

@@ -22,7 +22,7 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
-                prot=0.85, prot_th=0.3, shlim=2.5, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
+                prot=0.85, prot_th=0.3, shlim=2.0, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
                 rng_area=0.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
     for _c, _v in (('h', 0.0), ('s', 0.0), ('l', 0.0), ('x', 0.0)): DEFAULTS['cg%s_%s' % (_r, _c)] = _v
@@ -33,6 +33,7 @@ PROXY = 900                       # long side of the preview image, in pixels
 D65 = np.array([0.95047, 1, 1.08883], np.float32)
 X2S = np.array([[3.2404542, -1.5371385, -0.4985314], [-0.969266, 1.8760108, 0.041556], [0.0556434, -0.2040259, 1.0572252]], np.float32)
 S2X = np.linalg.inv(X2S).astype(np.float32)
+BRAD = np.array([[0.9555766, -0.0230393, 0.0631636], [-0.0282895, 1.0099416, 0.0210077], [0.0122982, -0.0204830, 1.3299098]], np.float32)   # XYZ D50 -> D65
 _S = {}                           # the session
 _D = 6 / 29
 
@@ -114,9 +115,19 @@ def read_dng(path):
     return cam, neutral, cm
 
 
+def read_extra(path):
+    """v24: forward matrix (opsional) dan penanda lens shading sudah diterapkan"""
+    with tifffile.TiffFile(path) as t:
+        tg = t.pages[0].tags
+        v = tg[50964].value if 50964 in tg else None
+        fm = (np.array(v[0::2], float) / np.array(v[1::2], float)).reshape(3, 3).astype(np.float32) if v is not None else None
+        return fm, 270 in tg and 'hdr_lsc=1' in str(tg[270].value)
+
+
 def apply_vig(cam, p, off=(0, 0), full=None):
     """koreksi vignette (lensa ultrawide): gain radial 1 + vig*(r^2 / r^4), r = 1 di sudut gambar PENUH; plus koreksi warna sudut.
     `off` / `full` = posisi jendela dan ukuran gambar penuh (W, H), supaya jendela 100% dan gambar simpan sama."""
+    if _S.get('lsc'): p = dict(p, vig=max(p['vig'] - 0.6, 0.0))        # peta kamera sudah mengoreksi: 0,6 pertama (nilai preset) tidak digandakan
     if p['vig'] == 0 and p['vig_g'] == 0 and p['vig_b'] == 0: return cam
     h, w = cam.shape[:2]; W, H = full or (w, h); d = 0.5 * float(np.hypot(W, H)); s = p['vig_shape']
     x2 = ((np.arange(w, dtype=np.float32) + off[0] - W / 2) / d) ** 2
@@ -138,8 +149,11 @@ def cam_to_lin(cam, p, off=(0, 0), full=None):
     cam = apply_vig(cam, p, off, full)
     neutral, cm = _S['neutral'], _S['cm']
     gains = np.array([2 ** (0.45 * p['temp']), 2 ** (-0.3 * p['tint']), 2 ** (-0.45 * p['temp'])])
-    d65n = cm @ D65; d65n = d65n / d65n[1]
-    lin = ((((cam * gains / neutral) * d65n) @ np.linalg.inv(cm).T) @ X2S.T).astype(np.float32)
+    if _S.get('fm') is not None:                                             # forward matrix -> XYZ D50 -> Bradford D65 -> sRGB
+        lin = ((cam * gains / neutral) @ (X2S @ BRAD @ _S['fm']).T).astype(np.float32)
+    else:
+        d65n = cm @ D65; d65n = d65n / d65n[1]
+        lin = ((((cam * gains / neutral) * d65n) @ np.linalg.inv(cm).T) @ X2S.T).astype(np.float32)
     Y = np.maximum(lum(lin), 0)[..., None]; mn = lin.min(-1, keepdims=True)
     k = np.where(mn < 0, Y / np.maximum(Y - mn, 1e-9), 1.0).astype(np.float32)
     return np.maximum(Y + k * (lin - Y), 0).astype(np.float32)
@@ -427,7 +441,8 @@ def open_dng(path, scale=1.0):
     cam, neutral, cm = read_dng(path)
     if scale < 0.999: cam = cv2.resize(cam, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)       # kamera: "hasil cepat" setengah resolusi
     sc = PROXY / max(cam.shape[:2])
-    _GC.clear(); _S.clear(); _S.update(cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
+    fm, lsc = read_extra(path)
+    _GC.clear(); _S.clear(); _S.update(fm=fm, lsc=lsc, cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
     try:                                                                                # v23: tabel noise pada resolusi asli (σ vs terang), dipakai batas angkat bayangan yang sadar noise
         h_, w_ = cam.shape[:2]; cy, cx = h_ // 2, w_ // 2; crop = cam[max(cy - 640, 0):cy + 640, max(cx - 640, 0):cx + 640]
         yl = np.clip(lum(cam_to_lin(crop, DEFAULTS)), 0, None).astype(np.float32); cen, sg = noise_floor(yl / max(float(np.percentile(yl, 99.5)), 1e-6))

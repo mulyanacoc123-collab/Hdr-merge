@@ -3,7 +3,7 @@ Format: RAW_SENSOR (16-bit), RAW10 (4 piksel / 5 byte), RAW12 (2 piksel / 3 byte
 Semua pola CFA dijadikan RGGB dengan memotong 1 baris/kolom (hdr_merge mengasumsikan RGGB).
 diag(): laporan lengkap untuk RAW yang rusak (ukuran buffer, stride, statistik kanal, profil baris/kolom, geseran antar pita, quick-look)."""
 import numpy as np, cv2, tifffile, json, glob, os, time, zipfile, shutil, tempfile
-import hdr_merge, hdr_render
+import hdr_merge, hdr_render, wave_a
 
 LOG = print
 
@@ -103,6 +103,7 @@ def write_dng(path, a, m, bl):
             (50728, 5, 3, _rat(m['neutral'], 1000000), True),
             (50713, 3, 2, (2, 2), True), (50714, 4, 4, tuple(int(round(x)) for x in bl), True),
             (50717, 4, 1, int(m['white']), True), (274, 3, 1, int(m.get('orient', 1)), True)]
+    if m.get('fm'): tags.append((50964, 10, 9, _rat(m['fm']), True))
     tifffile.imwrite(path, a, photometric=32803, compression=None, extratags=tags, subfiletype=0, metadata=None)
 
 
@@ -144,19 +145,37 @@ def ingest(burst_dir, half=False):
     out = os.path.join(burst_dir, 'dng'); os.makedirs(out, exist_ok=True)
     fr = _metas(burst_dir); assert len(fr) >= 2, 'burst butuh minimal 2 frame (ada %d)' % len(fr)
     cidx = int(np.argmin([abs(float(m.get('ev', 0))) for _, m in fr]))                     # frame dengan EV target paling dekat 0 = pusat (eksposur aktif)
+    neutral = np.mean([m['neutral'] for _, m in fr], 0)
+    cm, fm, cct = wave_a.color_matrices(fr[cidx][1], neutral)
+    for _, m in fr:
+        m['cm'] = cm
+        if fm: m['fm'] = fm
+        if cct: m['illum'] = 21
+    P('warna: %s, forward matrix %s' % ('matriks diinterpolasi pada ~%.0f K' % cct if cct else 'matriks tunggal dari kamera', 'dipakai' if fm else 'tidak'))
+    g = fr[cidx][1].get('gains')
+    if g: P('   gains kamera R %.3f B %.3f | dari neutral R %.3f B %.3f' % (2 * g[0] / (g[1] + g[2]), 2 * g[3] / (g[1] + g[2]), neutral[1] / neutral[0], neutral[1] / neutral[2]))
+    mc = fr[cidx][1]; side = dict(antiveil=bool(mc.get('antiveil', True)), noise={})
+    if mc.get('lsc_applied'): side['lsc_note'] = 'RAW sudah dikoreksi oleh HAL'
+    elif mc.get('lsc'): side['lsc'] = mc['lsc']
+    else: side['lsc_note'] = 'dimatikan atau kamera tidak melaporkan peta'
     for i, (rf, m) in enumerate(fr):
         t = time.time(); rep = []
         a, bl = to_rggb(unpack(rf, m, rep), m)
         if half: a = bin2(a, int(m['white']))
         name = 'cam_%02d_iso%d_%dus%s.dng' % (i, int(m['iso']), int(m['exp_ns']) // 1000, '_ref' if i == cidx else '')
         write_dng(os.path.join(out, name), a, m, bl)
+        ab = wave_a.noise_ab(m, bl, half)
+        if ab: side['noise'][name] = ab
         for x in rep[:-1]: P('   ' + x)
         P('frame %d: %s | %dx%d | ISO %d %.2f ms (target EV %+.1f) | CFA %s black %s white %d | %.1fs' % (
             i + 1, rep[-1], a.shape[1], a.shape[0], int(m['iso']), m['exp_ns'] / 1e6, float(m.get('ev', 0)), CFA_NAMES.get(int(m.get('cfa', 0))),
             '/'.join('%.0f' % x for x in bl), int(m['white']), time.time() - t))
         nc = noise_corr(a, bl)
         P('   ' + _stats(a, m, bl) + ('' if nc is None else ' | korelasi derau %.2f (NR kamera: %s)' % (nc, 'TERDETEKSI' if nc > 0.15 else 'tidak ada')))
+        P('   lantai gelap (persentil 0,1 dikurangi black): %.1f DN' % float(np.percentile(a[::3, ::3].astype(np.float32) - np.mean(bl), 0.1)))
         os.remove(rf)                                                        # hemat ruang: DNG sudah menyimpan datanya
+    if len(side['noise']) != len(fr): side['noise'] = {}                      # semua frame atau tidak sama sekali
+    with open(os.path.join(out, 'wave_a.json'), 'w') as fj: json.dump(side, fj)
     return out
 
 

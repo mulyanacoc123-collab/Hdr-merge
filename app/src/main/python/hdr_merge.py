@@ -1,4 +1,5 @@
 import numpy as np, cv2, tifffile, glob, re, os, sys, json, gc, time, tempfile, shutil
+import wave_a
 
 LOG = print                       # replaced by pipeline.py: progress lines go to a file that the app shows live
 
@@ -8,6 +9,7 @@ def P(*a):
 
 
 STEP = 200          # strip height for the merge pass
+PED = 256.0         # v24: pedestal demosaic, agar noise negatif tidak dipotong (lantai hitam tidak terangkat)
 
 
 _CODES = {'BlackLevel': 50714, 'WhiteLevel': 50717, 'AsShotNeutral': 50728, 'ColorMatrix1': 50721, 'Orientation': 274, 'Make': 271, 'Model': 272}
@@ -29,8 +31,9 @@ def read_meta(f):
         if bl.size < 4: bl = np.resize(bl, 4)
         an = tagval(tg, 'AsShotNeutral'); an = np.array([an[0] / an[1], an[2] / an[3], an[4] / an[5]])
         m = re.search(r'iso(\d+)', os.path.basename(f))
+        fm = tagval(tg, 'ForwardMatrix1'); fm = fm if fm is not None else (tg[50964].value if 50964 in tg else None)
         return dict(bl=bl[:4], white=float(tagval(tg, 'WhiteLevel', 1023)), neutral=an,
-                    cm=tuple(tagval(tg, 'ColorMatrix1')), orient=int(tagval(tg, 'Orientation', 1)),
+                    fm=tuple(fm) if fm is not None else None, cm=tuple(tagval(tg, 'ColorMatrix1')), orient=int(tagval(tg, 'Orientation', 1)),
                     iso=float(m.group(1)) if m else 800.0,
                     make=str(tagval(tg, 'Make', 'OnePlus')), model=str(tagval(tg, 'Model', 'IN2019')))
 
@@ -42,7 +45,8 @@ def load_bayer(f, bl):
 
 
 def demosaic(a):
-    return cv2.cvtColor(np.clip(a, 0, 65535).astype(np.uint16), cv2.COLOR_BAYER_BG2RGB_EA).astype(np.float32)
+    u = np.clip(a + (PED + 0.5), 0, 65535).astype(np.uint16)
+    return cv2.cvtColor(u, cv2.COLOR_BAYER_BG2RGB_EA).astype(np.float32) - np.float32(PED)
 
 
 def luma(x): return x[..., 0] * 0.3 + x[..., 1] * 0.55 + x[..., 2] * 0.15
@@ -60,11 +64,20 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     metas = [read_meta(f) for f in files]
     SAT = metas[0]['white'] - float(np.max(metas[0]['bl']))
     t0 = time.time(); P('%d frames' % n)
+    side = {}
+    try:
+        with open(os.path.join(folder, 'wave_a.json')) as fj: side = json.load(fj)
+    except Exception: pass
+    stripes = {}
+
+    def load(i):
+        a = load_bayer(files[i], metas[i]['bl']); stripes[i] = wave_a.destripe(a, SAT)
+        return a
 
     # ---------- pass 1: exposures ----------
     G, clipfrac = [], []
-    for f, m in zip(files, metas):
-        a = load_bayer(f, m['bl']); g = (a[0::2, 1::2] + a[1::2, 0::2]) / 2
+    for i in range(n):
+        a = load(i); g = (a[0::2, 1::2] + a[1::2, 0::2]) / 2
         G.append(g); clipfrac.append(float((g > 0.97 * SAT).mean())); del a
     med = [float(np.median(g)) for g in G]
     order = list(np.argsort(med))                       # dark -> bright
@@ -91,7 +104,8 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
 
     # ---------- pass 2: demosaic + align, spill to disk ----------
     tmp = tempfile.mkdtemp(prefix='mm_')
-    fr = demosaic(load_bayer(files[ref], metas[ref]['bl'])); H, W = fr.shape[:2]
+    P('garis vertikal dikoreksi (DN, 0 = tidak terdeteksi):', ', '.join('%.1f' % stripes.get(i, 0) for i in range(n)))
+    fr = demosaic(load(ref)); H, W = fr.shape[:2]
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     prep = lambda x: (np.clip((np.clip(luma(x) / SAT, 0, 1) ** (1 / 2.2)), 0, 1) * 255).astype(np.uint8)
     pr = cv2.GaussianBlur(prep(fr / expo[ref]).astype(np.float32), (0, 0), 1.5).astype(np.uint8)
@@ -101,7 +115,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     for i in range(n):
         if i == ref: x = fr
         else:
-            x0 = demosaic(load_bayer(files[i], metas[i]['bl']))
+            x0 = demosaic(load(i))
             cur = cv2.GaussianBlur(prep(x0 / expo[i]).astype(np.float32), (0, 0), 1.5).astype(np.uint8)
             fl = dis.calc(pr, cur, None)
             mag = np.hypot(fl[..., 0], fl[..., 1]); P('  frame %d/%d aligned: motion mean %.1f px, p99 %.1f px' % (i + 1, n, mag.mean(), np.percentile(mag, 99)))
@@ -134,7 +148,14 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     if transfer: P('motion blur detected -> fine detail taken from %d sharper frames; blurred frames only fill dark areas' % int(D.sum()))
 
     # ---------- pass 3: strip-wise noise-weighted merge ----------
-    a_i = np.array([1.504 * m['iso'] / 1600. for m in metas], np.float32)[:, None, None, None]; b0 = 0.4
+    ab = [(side.get('noise') or {}).get(os.path.basename(f_)) or (1.504 * m['iso'] / 1600., 0.4) for f_, m in zip(files, metas)]
+    a_i = np.array([v[0] for v in ab], np.float32)[:, None, None, None]; b_i = np.array([v[1] for v in ab], np.float32)[:, None, None]
+    P('model noise:', 'SENSOR_NOISE_PROFILE' if side.get('noise') else 'perkiraan dari ISO', '(a, b):', ', '.join('(%.3f, %.2f)' % tuple(v) for v in ab))
+    veil = wave_a.veil_weights(mm, expo, centers[0] if centers else ref, SAT) if side.get('antiveil', True) else {}
+    for i, w_ in veil.items(): P('anti-kabut %s: bobot rata-rata %.2f, dipotong > 50%% pada %.1f%% piksel' % (os.path.basename(files[i])[-24:-4], float(w_.astype(np.float32).mean()), 100 * float((w_ < 0.5).mean())))
+    var_map = np.zeros((H, W), np.float32)
+    dg_k = np.full((n, 1, 1), 9.0, np.float32)                               # deghost: frame yang lebih terang dari pusat diperiksa lebih ketat
+    if side.get('antiveil', True): dg_k[expo > 1.3 * expo[centers[0] if centers else ref]] = 1.0
     E = expo.astype(np.float32)[:, None, None, None]
     merged = np.zeros((H, W, 3), np.float32); share = np.zeros(n); sd_gain = []; eff_all = []
     if transfer: merged2 = np.zeros((H, W, 3), np.float32); sd2 = np.full((H, W), 1e6, np.float32)
@@ -143,12 +164,14 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         Sn = np.stack([np.asarray(m_[r0:r1], np.float32) for m_ in mm])       # normalised to brightest-frame units
         X = Sn * E                                                             # each frame's own raw units
         Xl = X[..., 0] * 0.3 + X[..., 1] * 0.55 + X[..., 2] * 0.15; El = E[..., 0]; Sl = Xl / El
-        var = (a_i[..., 0] * np.clip(Xl, 0, None) + b0) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
+        var = (a_i[..., 0] * np.clip(Xl, 0, None) + b_i) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
         wsat = np.clip((0.97 * SAT - X.max(-1)) / (0.07 * SAT), 0, 1)                   # a pixel counts as clipped as soon as ANY channel nears clipping
+        for i in range(n): wsat[i] = cv2.erode(wsat[i], np.ones((5, 5), np.uint8))       # tetangga area clip (bloom/demosaic) tidak dipakai
+        for i, w_ in veil.items(): wsat[i] *= w_[r0:r1]
         rs = Sl[ref]; rv = var[ref]
-        wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(9 * (var + rv), 1e-3)) ** 2); wg[ref] = 1
+        wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(dg_k * (var + rv), 1e-3)) ** 2); wg[ref] = 1
         w = wsat * wg / var; dead = w.sum(0) < 1e-9; w[int(np.argmin(expo))][dead] = 1
-        ws = np.maximum(w.sum(0), 1e-9)
+        ws = np.maximum(w.sum(0), 1e-9); var_map[r0:r1] = 1.0 / ws
         merged[r0:r1] = (w[..., None] * Sn).sum(0) / ws[..., None]
         if transfer:
             w2 = w * D[:, None, None]; s2 = w2.sum(0); ok2 = s2 > 1e-9; s2 = np.maximum(s2, 1e-9)
@@ -157,7 +180,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         for i in range(n): share[i] += float((w[i] / ws).mean()) * (r1 - r0)
         s = luma(merged[r0:r1]); band = (s > 20) & (s < 80)                   # shadow band (brightest-frame units)
         if band.any():
-            v_single = (a_i[longest, 0, 0, 0] * np.clip(s[band], 0, None) + b0)  # noise variance of the longest frame alone
+            v_single = (a_i[longest, 0, 0, 0] * np.clip(s[band], 0, None) + b_i[longest, 0, 0])  # noise variance of the longest frame alone
             v_eff = 1.0 / ws[band]
             sd_gain.append(np.median(np.sqrt(v_single / np.maximum(v_eff, 1e-9))))
     shutil.rmtree(tmp, ignore_errors=True)
@@ -171,6 +194,14 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         merged = al * merged2 + (1 - al) * fill
         P('detail transfer: %.0f%% of pixels taken directly from the sharp frames' % (100 * float(al.mean())))
         del merged2, sd2, hf, core, fill, snr, al
+    np.minimum(var_map, 1e5, out=var_map)
+    wave_a.chroma_nr(merged, var_map); del var_map, veil
+    P('denoise warna berbasis noise: selesai (luma tidak diubah)')
+    lsc = side.get('lsc')
+    if lsc:
+        gmax = wave_a.apply_shading(merged, lsc, SAT / float(expo.min()))
+        P('lens shading: peta kamera %dx%d diterapkan, gain maksimum %.2fx' % (int(lsc['cols']), int(lsc['rows']), gmax))
+    else: P('lens shading: tidak diterapkan (%s)' % side.get('lsc_note', 'tidak ada peta'))
     peak = float(np.percentile(merged.max(-1), 99.995))
     P('share of final signal per frame:', ', '.join('%.2f' % s for s in share))
     P('shadow noise: about %.2fx lower than the longest single frame' % (np.median(sd_gain) if sd_gain else float('nan')))
@@ -194,7 +225,8 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
             (50714, 4, 3, (0, 0, 0), True), (50717, 4, 3, (65535, 65535, 65535), True),
             (50730, 10, 1, (int(round(be_ev * 100000)), 100000), True),
             (274, 3, 1, m0['orient'], True)]
-    tifffile.imwrite(out_dng, data, photometric=34892, compression=None, extratags=tags, subfiletype=0, planarconfig='contig', description='hdr_peak_over_sat=%.5f' % c + (' hdr_shoulder=%.6f,%.6f' % shoulder if shoulder else ''), metadata=None)
+    if m0.get('fm'): tags.append((50964, 10, 9, m0['fm'], True))
+    tifffile.imwrite(out_dng, data, photometric=34892, compression=None, extratags=tags, subfiletype=0, planarconfig='contig', description='hdr_peak_over_sat=%.5f' % c + (' hdr_shoulder=%.6f,%.6f' % shoulder if shoulder else '') + (' hdr_lsc=1' if lsc else ''), metadata=None)
     P('wrote', out_dng, '(%.1f MB)' % (os.path.getsize(out_dng) / 1e6))
     if out_tiff or out_prev:
         cm = (np.array(m0['cm'][0::2], float) / np.array(m0['cm'][1::2], float)).reshape(3, 3)

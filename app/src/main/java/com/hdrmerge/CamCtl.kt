@@ -76,6 +76,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var flashOn by mutableStateOf(false)
     var nrOn by mutableStateOf(false)                      // NR/edge kamera saat memotret
     var brightEv by mutableFloatStateOf(2f)                // FOTO: frame terang maksimum relatif pusat (0 = tanpa frame lebih terang, 1, 2, 4 EV)
+    var lscOn by mutableStateOf(true)                      // v24: koreksi lens shading dari peta kamera
+    var antiVeil by mutableStateOf(true)                   // v24: anti-kabut saat merge
     var sound by mutableStateOf(true)                      // bunyi tit tiap frame tertangkap
     var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
     var total by mutableIntStateOf(0)
@@ -101,7 +103,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
@@ -124,6 +126,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
         lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); brightEv = prefs.getFloat("brightEv", 2f)
         engine.nrOn = nrOn
+        lscOn = prefs.getBoolean("lscOn", true); antiVeil = prefs.getBoolean("antiVeil", true)
+        engine.lscOn = lscOn; engine.antiVeil = antiVeil
         val pn = prefs.getString("preset", "") ?: ""
         presetIdx = vm.allPresets.indexOfFirst { it.name == pn }.coerceAtLeast(0)
     }
@@ -131,7 +135,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     private fun saveSettings() {
         prefs.edit().putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
-            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
+            .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putBoolean("lscOn", lscOn).putBoolean("antiVeil", antiVeil).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
     }
 
@@ -250,6 +254,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         engine.aeComp = (e / l.aeStep).roundToInt().coerceIn(l.aeMin, l.aeMax); engine.startPreview(previewShot())
     }
     fun setNr(on: Boolean) { nrOn = on; engine.nrOn = on }
+    fun toggleLsc(on: Boolean) { lscOn = on; engine.lscOn = on }
+    fun toggleAntiVeil(on: Boolean) { antiVeil = on; engine.antiVeil = on }
     /** setelah slider fokus dilepas: catat fokus yang diminta vs yang dilaporkan kamera (bukti lensa benar-benar bergerak) */
     fun logFocus() {
         val want = focusVal
