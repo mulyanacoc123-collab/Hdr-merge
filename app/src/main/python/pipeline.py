@@ -1,6 +1,8 @@
 """entry points called from Kotlin (Chaquopy). Progress lines are appended to a log file that the UI polls."""
 import traceback
 import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles
+import semantic
+semantic.install(hdr_render)
 
 _log_path = None
 
