@@ -322,7 +322,7 @@ def finish(e, p, G, H=None, sharpen=False):
     if sharpen and p['sharp'] > 0:
         gd = np.clip(Y / 0.15, 0, 1); b1 = cv2.GaussianBlur(Y, (0, 0), 1.1); b2 = cv2.GaussianBlur(Y, (0, 0), 3.0)
         d1 = Y - b1; d2 = b1 - b2
-        if tau is not None: d1 = core(d1, tau); d2 = core(d2, 0.6 * tau)
+        if tau is not None: d1 = core(d1, 0.4 * tau); d2 = core(d2, 0.24 * tau)
         Ys = Y + gd * p['sharp'] * (0.9 * d1 + 0.35 * d2)                                                    # edge sharpening, guarded in the dark, noise-cored
         k3 = np.ones((3, 3), np.uint8); lo = cv2.erode(Y, k3); hi = cv2.dilate(Y, k3); m3 = 0.12 * (hi - lo)
         Y = np.clip(np.clip(Ys, lo - m3, hi + m3), 0, 1)                                                     # v25: anti-halo, tidak melampaui tetangga 3x3

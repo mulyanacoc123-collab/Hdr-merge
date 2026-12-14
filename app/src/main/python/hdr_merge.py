@@ -86,7 +86,13 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     for k in range(n - 2, -1, -1):                      # chain adjacent ratios (robust for wide brackets)
         a, b = order[k], order[k + 1]
         ok = (G[b] > 25) & (G[b] < 0.8 * SAT) & (G[a] > 12) & (G[a] < 0.9 * SAT)
-        expo[a] = expo[b] * float(np.median(G[a][ok] / G[b][ok]))
+        ex = [re.search(r'iso(\d+)_(\d+)us', os.path.basename(files[j])) for j in (a, b)]
+        if ok.sum() >= 500: ratio = float(np.median(G[a][ok] / G[b][ok]))
+        elif all(ex):
+            ratio = float(np.prod([float(v) for v in ex[0].groups()]) / np.prod([float(v) for v in ex[1].groups()]))
+            P('frame terlalu gelap untuk diukur: rasio eksposur diambil dari metadata')
+        else: ratio = max(med[a], 0.5) / max(med[b], 0.5)
+        expo[a] = expo[b] * ratio
     expo /= expo[top]                                   # brightest frame = 1.0
     longest = int(np.argmax(expo))
     ab = [(side.get('noise') or {}).get(os.path.basename(f_)) or (1.504 * m['iso'] / 1600., 0.4) for f_, m in zip(files, metas)]
@@ -128,7 +134,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
             mag = np.hypot(mx_ - xx, my_ - yy); P('  frame %d/%d aligned: motion mean %.1f px, p99 %.1f px (%s)' % (i + 1, n, mag.mean(), np.percentile(mag, 99), how))
             x = np.stack([cv2.remap(x0[..., c], mx_, my_, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT) for c in range(3)], -1)
             x = np.minimum(x, x0.max()); del x0, mag, mx_, my_
-        p = os.path.join(tmp, 'f%d.npy' % i); np.save(p, (x / expo[i]).astype(np.float16)); paths.append(p)
+        p = os.path.join(tmp, 'f%d.npy' % i); np.save(p, (x / expo[i]).astype(np.float16 if SAT / expo.min() < 30000 else np.float32)); paths.append(p)
         if i != ref: del x
         gc.collect()
     del fr, yy, xx
@@ -167,10 +173,11 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         var = (a_i[..., 0] * np.clip(Xl, 0, None) + b_i) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
         wsat = np.clip((0.97 * SAT - X.max(-1)) / (0.07 * SAT), 0, 1)                   # a pixel counts as clipped as soon as ANY channel nears clipping
         for i in range(n): wsat[i] = cv2.erode(wsat[i], np.ones((5, 5), np.uint8))       # tetangga area clip (bloom/demosaic) tidak dipakai
+        ref_ok = wsat[ref].copy()
         for i, w_ in veil.items(): wsat[i] *= w_[r0:r1]
         for i, w_ in motion.items(): wsat[i] *= w_[r0:r1]
         rs = Sl[ref]; rv = var[ref]
-        wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(dg_k * (var + rv), 1e-3)) ** 2); wg[ref] = 1
+        wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(dg_k * (var + rv), 1e-3)) ** 2); wg += (1 - ref_ok) * (1 - wg); wg[ref] = 1     # acuan clip: jangan dipakai menilai ghost
         w = wsat * wg / var; dead = w.sum(0) < 1e-9; w[int(np.argmin(expo))][dead] = 1
         ws = np.maximum(w.sum(0), 1e-9); var_map[r0:r1] = 1.0 / ws
         merged[r0:r1] = (w[..., None] * Sn).sum(0) / ws[..., None]

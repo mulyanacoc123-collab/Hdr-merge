@@ -182,11 +182,18 @@ def restore(x, runner, strength=1.0, to_model=enc, from_model=dec, progress=None
     for y0, w_ in zip(ys, wyl): Wy[y0:y0 + T] += w_
     for x0, w_ in zip(xs, wxl): Wx[x0:x0 + T] += w_
     out = np.zeros((Hp, Wp, 3), np.float32); done = 0; n = len(ys) * len(xs); fin = 0; st = float(np.clip(strength, 0, 1))
+    stat = np.array([np.inf, -np.inf, 0, np.inf, -np.inf, 0.0]); t0 = time.time()
     for iy, y0 in enumerate(ys):
         for ix, x0 in enumerate(xs):
             w2 = (wyl[iy][:, None] * wxl[ix][None, :])[..., None]
             t = to_model(x[y0:y0 + T, x0:x0 + T]); r = runner.run(np.ascontiguousarray(t, dtype=np.float32))
             if r.shape[:2] != (T, T): raise RuntimeError('keluaran model %s != tile %dx%d (model harus 1x tanpa pembesaran)' % (r.shape, T, T))
+            mi, mo = float(t.mean()), float(r.mean())
+            why = 'NaN/Inf' if not np.isfinite(r).all() else 'hitam' if mi > 0.03 and mo < 0.25 * mi else 'rata-rata melenceng' if abs(mo - mi) > 0.2 else ''
+            if why or done == 0:
+                P('AI tensor masuk min %.3f max %.3f mean %.3f | keluar min %.3f max %.3f mean %.3f' % (t.min(), t.max(), mi, r.min(), r.max(), mo))
+            if why: raise RuntimeError('keluaran tidak wajar (%s) pada tile %d' % (why, done + 1))
+            stat = np.array([min(stat[0], t.min()), max(stat[1], t.max()), stat[2] + mi, min(stat[3], r.min()), max(stat[4], r.max()), stat[5] + mo])
             out[y0:y0 + T, x0:x0 + T] += r.astype(np.float32) * w2; done += 1
             if progress and done % 10 == 0: progress(done, n)
         lim = ys[iy + 1] if iy + 1 < len(ys) else Hp                          # baris di bawah lim masih akan ditulis tile baris berikut
@@ -194,4 +201,5 @@ def restore(x, runner, strength=1.0, to_model=enc, from_model=dec, progress=None
             band = out[fin:lim] / np.maximum(Wy[fin:lim, None, None] * Wx[None, :, None], 1e-12)
             out[fin:lim] = x[fin:lim] * (1 - st) + from_model(band) * st
             fin = lim
+    P('AI semua tile: masuk %.3f..%.3f mean %.3f | keluar %.3f..%.3f mean %.3f | %.0f ms/tile | %s' % (stat[0], stat[1], stat[2] / n, stat[3], stat[4], stat[5] / n, 1000 * (time.time() - t0) / n, getattr(runner, 'info', '')))
     return out[:H, :W] if (pad_h or pad_w) else out

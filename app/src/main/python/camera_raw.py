@@ -158,9 +158,14 @@ def ingest(burst_dir, half=False):
     if mc.get('lsc_applied'): side['lsc_note'] = 'RAW sudah dikoreksi oleh HAL'; side['lsc_done'] = True
     elif mc.get('lsc'): side['lsc'] = mc['lsc']
     else: side['lsc_note'] = 'dimatikan atau kamera tidak melaporkan peta'
+    # satu burst = satu tata letak: dideteksi dari frame paling terang (frame gelap = noise, deteksinya bisa salah)
+    brf, bm = max(fr, key=lambda f: f[1]['exp_ns'] * f[1]['iso'])
+    lay = detect_layout(np.fromfile(brf, np.uint8), bm)
+    P('tata letak RAW burst: %dx%d stride %d' % (lay['w'], lay['h'], lay['rowStride']))
     for i, (rf, m) in enumerate(fr):
         t = time.time(); rep = []
-        a, bl = to_rggb(unpack(rf, m, rep), m)
+        m.update({k: lay[k] for k in ('w', 'h', 'rowStride')})
+        a, bl = to_rggb(unpack(rf, m, rep, fix=False), m)
         if half: a = bin2(a, int(m['white']))
         name = 'cam_%02d_iso%d_%dus%s.dng' % (i, int(m['iso']), int(m['exp_ns']) // 1000, '_ref' if i == cidx else '')
         write_dng(os.path.join(out, name), a, m, bl)
