@@ -163,7 +163,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         if (queue > 0 || capturing) { status = "Antrean belum kosong"; return }
         val before = tempMb()
         (File(app.filesDir, "camera").listFiles() ?: emptyArray()).filter { it.name != "last.dng" }.forEach { it.deleteRecursively() }
-        (app.cacheDir.listFiles() ?: emptyArray()).forEach { it.deleteRecursively() }
+        (app.cacheDir.listFiles() ?: emptyArray()).filter { it.name != "chaquopy" }.forEach { it.deleteRecursively() }
         status = "Dibersihkan: ${before - tempMb()} MB"; log(status)
     }
 

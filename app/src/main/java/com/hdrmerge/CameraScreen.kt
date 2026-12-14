@@ -256,6 +256,10 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         Opt("Noise reduction & edge dari kamera saat memotret (MATI = lebih tajam, NR dikerjakan saat merge)", cam.nrOn) { cam.setNr(it) }
         Opt("Koreksi lens shading dari kamera (sudut gelap / magenta-hijau)", cam.lscOn) { cam.toggleLsc(it) }
         Opt("Anti-kabut saat merge (batasi frame terang yang menyebarkan cahaya)", cam.antiVeil) { cam.toggleAntiVeil(it) }
+        Text("Semantic tuning (juga dipakai Studio):", color = Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SEM_MODES.forEachIndexed { i, n -> FilterChip(vm.semMode == i, { vm.chooseSem(i) }, { Text(n, fontSize = 11.sp) }) }
+        }
         Text("FOTO: frame lebih terang dari pusat (EV aktif) maks:", color = Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(0f to "tidak", 1f to "+1 EV", 2f to "+2 EV", 4f to "+4 EV").forEach { (v, n) -> FilterChip(cam.brightEv == v, { cam.brightEv = v }, { Text(n, fontSize = 11.sp) }) }

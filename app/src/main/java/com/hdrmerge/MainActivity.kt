@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -65,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SegRunner.app = applicationContext
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)   // long jobs: keep the screen (and the process) alive
         setContent { HdrApp(vm) }
@@ -252,6 +255,10 @@ private fun StudioControls(vm: MainVm, onImport: () -> Unit, onPickModel: () -> 
         if (open) specs.forEach { s -> Knob(s.label, vm.vals[s.key] ?: s.def, s.min..s.max) { v -> vm.setVal(s.key, v) } }
     }
 
+    var semOpen by remember { mutableStateOf(true) }
+    TextButton({ semOpen = !semOpen }) { Text((if (semOpen) "▼ " else "▶ ") + "Semantic tuning: " + SEM_MODES[vm.semMode]) }
+    if (semOpen) SemPanel(vm)
+
     // color grading 3 arah
     var gradOpen by remember { mutableStateOf(false) }
     TextButton({ gradOpen = !gradOpen }) { Text((if (gradOpen) "▼ " else "▶ ") + "Color grading 3 arah (roda: bayangan / tengah / sorotan)") }
@@ -285,6 +292,29 @@ private fun StudioControls(vm: MainVm, onImport: () -> Unit, onPickModel: () -> 
         Text(if (vm.saving) "Menyimpan JPEG…" else "Simpan JPEG")
     }
     if (vm.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+}
+
+/** mode semantic, overlay area + legenda, simpan berkas debug */
+@Composable
+private fun SemPanel(vm: MainVm) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SEM_MODES.forEachIndexed { i, n -> FilterChip(vm.semMode == i, { vm.chooseSem(i) }, { Text(n) }) }
+    }
+    if (vm.semInfo.isNotEmpty()) Text("Aktif: " + vm.semInfo, fontSize = 12.sp)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(vm.semOverlay, { vm.toggleSemOverlay(it) }); Text("Tampilkan overlay area (tidak ikut ke JPEG hasil)", fontSize = 13.sp)
+    }
+    if (vm.semOverlay) SEM_LEGEND.chunked(3).forEach { row ->
+        Row(Modifier.fillMaxWidth()) {
+            row.forEach { (name, argb) ->
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(12.dp).background(Color(argb)))
+                    Text(" $name", fontSize = 10.sp)
+                }
+            }
+        }
+    }
+    OutlinedButton({ vm.saveSemDebug() }, enabled = !vm.saving) { Text("Simpan overlay/debug (berkas terpisah)") }
 }
 
 /** model ONNX offline: pilih, muat & uji, ON/OFF dan kekuatan. Tanpa model / gagal -> pemrosesan deterministik */

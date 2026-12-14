@@ -1,153 +1,416 @@
-"""v28: 9 area. Model TFLite (PASCAL VOC) hanya memberi kendaraan, orang, tanaman pot; area lain dari aturan warna/tekstur.
-Peta dibuat SEKALI dari pratinjau netral, sehingga preview, 100% dan simpan konsisten."""
-import numpy as np, cv2, os, time, tempfile
+"""areas.py v30: semantic tuning per area. Mode 0=Off, 1=Aturan bawaan (heuristik), 2=TFLite, 3=Otomatis.
+Membungkus fungsi hdr_render (berkas hdr_render tidak diubah). Mask dihitung SEKALI di proxy dari tampilan netral,
+jadi preview, jendela 100% dan simpan memakai area yang sama. Gagal di mana pun -> gambar tanpa perlakuan + alasan di log."""
+import numpy as np, cv2, json, os, time, tempfile
 
-LOG = print
-STRENGTH = 1.0                    # 0 = matikan perlakuan area, bloom, dan bahu
-NAMES = ['langit', 'daun', 'batu', 'tanah', 'air', 'tembok', 'kulit', 'kayu', 'kendaraan']
-#            saturasi, detail, tekan highlight
-TREAT = [(1.06, -0.30, .25), (1.06, .35, .20), (1.00, .45, .15), (1.03, .35, .10), (1.04, .20, .30),
-         (1.00, .10, .20), (0.97, -.15, .25), (1.04, .50, .15), (1.02, .25, .45)]
-VEHICLE, PERSON, PLANT = (1, 2, 4, 6, 7, 14, 19), 15, 16
+R = None                                   # modul hdr_render, diisi install()
+MODES = ['Off', 'Aturan bawaan', 'TFLite', 'Otomatis']
+# kunci, nama, warna overlay RGB, (saturasi, detail, tekan highlight, denoise warna, denoise luma)
+CATS = [
+    ('langit',    'Langit',            (0, 140, 255),   (1.04, 0.00, .50, .5, .25)),
+    ('daun',      'Daun',              (0, 200, 0),     (0.96, .25, .10, .1, 0)),
+    ('batu',      'Bebatuan',          (140, 140, 140), (1.00, .25, 0, .2, 0)),
+    ('tanah',     'Tanah',             (150, 90, 30),   (0.98, .20, 0, .2, 0)),
+    ('air',       'Air',               (0, 255, 255),   (1.00, .10, .40, .3, .10)),
+    ('tembok',    'Tembok',            (240, 225, 160), (0.98, .05, .15, .3, .15)),
+    ('kulit',     'Kulit',             (255, 170, 140), (0.97, -.15, .30, .3, .15)),
+    ('kayu',      'Kayu',              (200, 130, 0),   (1.00, .25, 0, .1, 0)),
+    ('kendaraan', 'Kendaraan',         (255, 0, 0),     (0.93, .15, .70, .2, 0)),
+    ('cahaya',    'Cahaya kuat',       (255, 255, 0),   (0.95, 0.00, 1.0, .3, 0)),
+    ('bayangan',  'Bayangan',          (90, 0, 160),    (0.92, -.20, 0, .8, .35)),
+    ('jalan',     'Jalan/aspal',       (60, 60, 110),   (0.95, .15, .20, .4, .15)),
+    ('lantai',    'Lantai indoor',     (180, 180, 80),  (0.97, .10, .25, .3, .15)),
+    ('pakaian',   'Pakaian/kain',      (255, 0, 200),   (0.97, .20, .20, .2, .05)),
+    ('bangunan',  'Bangunan/atap',     (255, 120, 0),   (0.98, .20, .20, .2, 0)),
+    ('bunga',     'Bunga/semak',       (150, 255, 0),   (0.97, .25, .35, .1, 0)),
+    ('kaca',      'Kaca/mengkilap',    (170, 220, 255), (0.97, .10, .80, .2, 0)),
+    ('subjek',    'Subjek/objek',      (255, 255, 255), (1.00, .30, .20, .1, 0)),
+]
+KEYS = [c[0] for c in CATS]
+TONAL = ('cahaya', 'bayangan')
+# 21 kelas PASCAL VOC (DeepLabV3): yang dipakai
+VOC_VEH = (1, 2, 4, 6, 7, 14, 19)
+VOC_OBJ = (3, 5, 8, 9, 10, 11, 12, 13, 17, 18)
+STRENGTH = 1.0
+CTX = None                                 # wilayah render saat ini (koordinat gambar penuh)
+C = {}                                     # cache sesi
+STATUS = ''
+ORIG = None                                # render_img asli
 
 
-def P(*a): LOG(' '.join(str(x) for x in a))
-def ss(t): t = np.clip(t, 0, 1); return t * t * (3 - 2 * t)
-def box(v, lo, hi, s): return ss((v - lo) / s + 0.5) * ss((hi - v) / s + 0.5)        # 1 di dalam [lo, hi], tepi halus
+def log(m):
+    R.LOG(str(m))
 
 
-def tflite(e):
-    """kelas 520x520 atau None (alasan dicatat)"""
+def cfg():
     try:
-        from com.chaquo.python import Python
-        from java import jclass
-        x = np.nan_to_num(cv2.resize(e, (520, 520), interpolation=cv2.INTER_AREA))
-        d = tempfile.gettempdir(); fi = os.path.join(d, 'seg_in.bin'); fo = os.path.join(d, 'seg_out.bin')
-        np.ascontiguousarray(np.clip(x, 0, 1), dtype='<f4').tofile(fi)
+        with open(os.path.join(os.environ.get('HOME', '.'), 'sem.json')) as f:
+            o = json.load(f)
+        return int(np.clip(o.get('mode', 3), 0, 3)), bool(o.get('overlay', False))
+    except Exception:
+        return 3, False
+
+
+def sstep(a, lo, hi):
+    t = np.clip((a - lo) / (hi - lo), 0, 1)
+    return (t * t * (3 - 2 * t)).astype(np.float32)
+
+
+def gb(a, s):
+    return cv2.GaussianBlur(a, (0, 0), s)
+
+
+# ------------------------------------------------------------------ model TFLite
+def tflite_classes(rgb):
+    """rgb 0..1 (h,w,3) -> peta kelas VOC seukuran gambar. Melempar galat dengan alasan yang jelas."""
+    from java import jclass
+    tmp = tempfile.gettempdir(); os.makedirs(tmp, exist_ok=True)
+    fi, fo = os.path.join(tmp, 'seg_in.bin'), os.path.join(tmp, 'seg_out.bin')
+    try:
+        np.ascontiguousarray(cv2.resize(rgb, (520, 520), interpolation=cv2.INTER_AREA), dtype='<f4').tofile(fi)
         if os.path.exists(fo): os.remove(fo)
         t = time.time()
-        r = str(jclass('com.hdrmerge.TfliteRunner').segment(Python.getPlatform().getApplication(), fi, fo))
-        if r != 'OK': raise RuntimeError(r)
-        c = np.fromfile(fo, np.uint8)
-        if c.size != 520 * 520: raise RuntimeError('keluaran kosong/ukuran salah: %d' % c.size)
-        P('segmentasi TFLite: kelas min %d max %d mean %.2f | %.0f ms' % (c.min(), c.max(), c.mean(), 1000 * (time.time() - t)))
-        if c.max() > 20: raise RuntimeError('indeks kelas di luar 0..20')
-        P('   kendaraan %.1f%% orang %.1f%% tanaman pot %.1f%%' % (100 * np.isin(c, VEHICLE).mean(), 100 * (c == PERSON).mean(), 100 * (c == PLANT).mean()))
-        return c.reshape(520, 520)
-    except Exception as ex:
-        P('segmentasi TFLite FALLBACK ke aturan warna/tekstur: %s' % str(ex)[:160])
-        return None
+        r = str(jclass('com.hdrmerge.SegRunner').run(fi, fo))
+        if not r.startswith('OK'): raise RuntimeError(r)
+        m = np.fromfile(fo, np.uint8)
+        if m.size != 520 * 520: raise RuntimeError('ukuran keluaran %d, harus %d' % (m.size, 520 * 520))
+        if m.max() > 20: raise RuntimeError('kelas di luar 0..20 (maks %d)' % m.max())
+        frac = np.bincount(m, minlength=21)[1:] / float(m.size)
+        if frac.max() > 0.85: raise RuntimeError('tidak wajar: satu kelas objek menutupi %.0f%% gambar' % (100 * frac.max()))
+        log('TFLite: %s | %.0f ms | objek %.1f%% piksel' % (r, (time.time() - t) * 1000, 100 * float((m > 0).mean())))
+        h, w = rgb.shape[:2]
+        return cv2.resize(m.reshape(520, 520), (w, h), interpolation=cv2.INTER_NEAREST)
+    finally:
+        for p in (fi, fo):
+            if os.path.exists(p): os.remove(p)
 
 
-def build_maps(H, e, seg):
-    """e: pratinjau netral sRGB 0..1. Hasil: peta (saturasi, detail, highlight, bobot daun)"""
-    e = np.clip(np.nan_to_num(e), 0, 1).astype(np.float32)
-    h, w = e.shape[:2]
-    L, a, b = H.rgb2lab(e); C = np.hypot(a, b); hue = np.degrees(np.arctan2(b, a)) % 360
-    yy = np.linspace(0, 1, h, dtype=np.float32)[:, None] * np.ones((1, w), np.float32)
-    bl = lambda v: cv2.boxFilter(v, -1, (9, 9))
-    tex = np.sqrt(np.maximum(bl(L * L) - bl(L) ** 2, 0))
-    gx = cv2.Sobel(L, cv2.CV_32F, 1, 0); gy = cv2.Sobel(L, cv2.CV_32F, 0, 1)
-    jx, jy, jxy = [cv2.boxFilter(v, -1, (21, 21)) for v in (gx * gx, gy * gy, gx * gy)]
-    coh = np.sqrt((jx - jy) ** 2 + 4 * jxy ** 2) / (jx + jy + 1e-3)                    # serat = arah gradien seragam
-    zero = np.zeros_like(L)
-    cls = None if seg is None else cv2.resize(seg, (w, h), interpolation=cv2.INTER_NEAREST)
-    mk = lambda ids: zero if cls is None else np.isin(cls, ids).astype(np.float32)
-    person, plant, vehicle = mk([PERSON]), mk([PLANT]), mk(list(VEHICLE))
-    skin_c = box(hue, 30, 70, 10) * box(C, 10, 40, 6) * box(L, 30, 85, 8)
-    skin = skin_c * (person if cls is not None else 0.5 * box(tex, 0, 4, 2))
-    green = box(hue, 95, 170, 14) * box(C, 9, 90, 5)
-    raw = [
-        box(yy, -1, .5, .15) * np.maximum(box(hue, 215, 300, 14) * box(C, 5, 60, 4) * box(L, 45, 101, 10), box(C, -1, 9, 4) * box(L, 75, 101, 8)) * box(tex, -1, 3, 2),
-        green * np.maximum(ss((tex - 1) / 2), plant),
-        box(C, -1, 10, 4) * box(L, 22, 75, 10) * box(tex, 4, 40, 2) * box(yy, .4, 2, .15),
-        box(hue, 40, 90, 10) * box(C, 8, 32, 5) * box(L, 18, 65, 8) * box(tex, 2, 30, 1.5) * box(yy, .6, 2, .15) * (1 - ss((coh - .35) / .2)),
-        box(hue, 180, 290, 15) * box(C, 5, 50, 4) * box(tex, 1.5, 12, 1) * box(yy, .5, 2, .12),
-        box(C, -1, 18, 5) * box(L, 40, 92, 8) * box(tex, -1, 3, 1.5) * box(yy, .2, 2, .15),
-        skin,
-        box(hue, 35, 80, 8) * box(C, 14, 48, 5) * box(L, 22, 72, 8) * box(tex, 2, 25, 1.5) * ss((coh - .35) / .2),
-        vehicle,
-    ]
-    free = 1 - person * (1 - np.clip(skin_c, 0, 1))                                    # baju/rambut orang tidak ikut kelas lain
-    taken = zero.copy(); masks = [None] * 9
-    for i in (8, 6, 1, 0, 7, 4, 3, 2, 5):                                               # urutan prioritas
-        m = np.clip(H.guided(L / 100, raw[i].astype(np.float32), 8, 1e-3), 0, 1) * (1 - taken)
-        if i not in (8, 6): m *= free
-        masks[i] = m; taken = np.clip(taken + m, 0, 1)
-    P('area (' + ', '.join('%s %.0f%%' % (n, 100 * m.mean()) for n, m in zip(NAMES, masks)) + ')')
-    rest = 1 - taken
-    maps = [rest * base + sum(m * t[k] for m, t in zip(masks, TREAT)) for k, base in enumerate((1.0, 0.0, 0.15))]
-    return [np.float32(v) for v in maps + [masks[1]]]
+# ------------------------------------------------------------------ aturan
+def features(base, ylin):
+    h, w = base.shape[:2]
+    hsv = cv2.cvtColor(base, cv2.COLOR_RGB2HSV)
+    ycc = cv2.cvtColor((base * 255 + .5).astype(np.uint8), cv2.COLOR_RGB2YCrCb)
+    g = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
+    mu = cv2.blur(g, (9, 9)); std = np.sqrt(np.maximum(cv2.blur(g * g, (9, 9)) - mu * mu, 0))
+    s = gb(g, 1.0); gx = cv2.Sobel(s, cv2.CV_32F, 1, 0); gy = cv2.Sobel(s, cv2.CV_32F, 0, 1)
+    jxx = cv2.blur(gx * gx, (21, 21)); jyy = cv2.blur(gy * gy, (21, 21)); jxy = cv2.blur(gx * gy, (21, 21))
+    coh = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / (jxx + jyy + 1e-6)          # 1 = garis searah
+    rel = np.maximum(ylin, 1e-6) / max(float(np.median(ylin)), 1e-5)
+    y = np.repeat(np.linspace(0, 1, h, dtype=np.float32)[:, None], w, 1)
+    return dict(h=hsv[..., 0], s=hsv[..., 1], v=hsv[..., 2], cr=ycc[..., 1], cb=ycc[..., 2], g=g, std=std, coh=coh,
+                ev=np.log2(rel).astype(np.float32), y=y, lab=cv2.cvtColor(base, cv2.COLOR_RGB2LAB))
 
 
-def treat(H, e, maps, full, win):
-    t0 = time.time()
-    h, w = e.shape[:2]
-    if win is not None and win[0] == (h, w):
-        x0, y0, x1, y1 = win[1]; ph, pw = maps[0].shape
-        maps = [m[int(y0 * ph):max(int(np.ceil(y1 * ph)), int(y0 * ph) + 1), int(x0 * pw):max(int(np.ceil(x1 * pw)), int(x0 * pw) + 1)] for m in maps]
-    sat, det, hl, leaf = [cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR) for m in maps]
+def hue(f, lo, hi, soft=10):
+    return sstep(f['h'], lo - soft, lo) * (1 - sstep(f['h'], hi, hi + soft))
+
+
+def connected(score, edge, min_frac=0.005):
+    """hanya komponen yang menyentuh tepi atas ('top') atau bawah ('bottom')"""
+    m = cv2.morphologyEx((score > 0.35).astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lb, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    h = m.shape[0]; keep = np.zeros(m.shape, np.float32)
+    for i in range(1, n):
+        top = st[i, cv2.CC_STAT_TOP]; bot = top + st[i, cv2.CC_STAT_HEIGHT]
+        if st[i, cv2.CC_STAT_AREA] < min_frac * m.size: continue
+        if (edge == 'top' and top <= 0.05 * h) or (edge == 'bottom' and bot >= 0.95 * h): keep[lb == i] = 1
+    return keep * score
+
+
+def rules(f):
+    h, s, v, std, coh, ev, y = [f[k] for k in ('h', 's', 'v', 'std', 'coh', 'ev', 'y')]
+    smooth = 1 - sstep(std, .025, .06); rough = sstep(std, .04, .09); low = 1 - sstep(s, .18, .32)
+    o = {}
+    sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .78, .9)) * sstep(v, .45, .6) * smooth * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
+    o['langit'] = connected(sky, 'top', .004)
+    green = hue(f, 65, 165) * sstep(s, .18, .3) * sstep(v, .08, .16)
+    o['daun'] = green * sstep(std, .012, .03)
+    near = cv2.dilate((o['daun'] > .4).astype(np.float32), np.ones((15, 15), np.uint8))
+    vivid = (1 - hue(f, 45, 175)) * sstep(s, .45, .65) * sstep(v, .25, .4) * rough
+    o['bunga'] = np.maximum(green * sstep(std, .10, .16), vivid * near * .95)
+    skin = sstep(f['cr'].astype(np.float32), 136, 142) * (1 - sstep(f['cr'].astype(np.float32), 168, 176)) * \
+        sstep(f['cb'].astype(np.float32), 78, 86) * (1 - sstep(f['cb'].astype(np.float32), 122, 130))
+    skin = skin * sstep(v, .3, .45) * sstep(s, .18, .28) * (1 - sstep(s, .55, .7)) * (1 - sstep(std, .03, .06))
+    o['kulit'] = skin * (1 - sstep(cv2.blur((skin > .5).astype(np.float32), (101, 101)), .25, .45))     # bidang luas = bukan kulit
+    below = cv2.warpAffine((o['kulit'] > .5).astype(np.float32), np.float32([[1, 0, 0], [0, 1, 24]]), (s.shape[1], s.shape[0]))
+    o['pakaian'] = cv2.dilate(below, np.ones((31, 31), np.uint8)) * (1 - skin) * (1 - sstep(std, .08, .12)) * .6
+    brown = hue(f, 12, 42, 6) * sstep(s, .22, .34) * (1 - sstep(s, .75, .85)) * sstep(v, .1, .18) * (1 - sstep(v, .72, .85))
+    o['kayu'] = brown * sstep(coh, .35, .55) * sstep(std, .015, .03)
+    o['tanah'] = brown * (1 - sstep(coh, .3, .5)) * sstep(std, .02, .04) * sstep(y, .5, .65)
+    ground = low * sstep(v, .06, .14) * (1 - sstep(v, .75, .9)) * (1 - sstep(std, .07, .11)) * sstep(y, .55, .7)
+    ground = connected(ground, 'bottom', .01)
+    free = 1 - sstep(gb(ground, 3), .1, .4)                                  # tanah/jalan bukan kulit atau kain
+    o['kulit'] = o['kulit'] * free; o['pakaian'] = o['pakaian'] * free
+    indoor = float((o['langit'] > .35).mean()) < .01 and float((o['daun'] > .35).mean()) < .03
+    o['lantai' if indoor else 'jalan'] = ground
+    o['bangunan'] = sstep(coh, .45, .65) * sstep(std, .025, .05) * (1 - sstep(y, .65, .8)) * (1 - green) * .85
+    o['tembok'] = (1 - sstep(std, .035, .065)) * (1 - sstep(s, .4, .55)) * sstep(v, .2, .32) * sstep(y, .08, .2) * (1 - sstep(y, .75, .85)) * .7
+    o['batu'] = low * rough * (1 - sstep(coh, .3, .5)) * sstep(v, .08, .16) * .65
+    # air: sangat ketat (dulu banyak salah positif di bayangan): biru/toska, halus, lebar, bawah, langit terlihat
+    water = hue(f, 175, 235) * sstep(s, .2, .32) * sstep(v, .3, .45) * smooth * sstep(y, .5, .62)
+    wm = (water > .4).astype(np.uint8); n, lb, st, _ = cv2.connectedComponentsWithStats(wm, 8)
+    air = np.zeros_like(water)
+    if float((o['langit'] > .35).mean()) > .03:
+        for i in range(1, n):
+            if st[i, cv2.CC_STAT_AREA] > .03 * wm.size and st[i, cv2.CC_STAT_WIDTH] > 1.5 * st[i, cv2.CC_STAT_HEIGHT]: air[lb == i] = water[lb == i]
+    o['air'] = air
+    spec = sstep(f['g'] - gb(f['g'], 8), .18, .3) * (1 - sstep(s, .25, .4))
+    o['kaca'] = cv2.dilate(spec, np.ones((5, 5), np.uint8)) * (1 - sstep(cv2.blur(std, (31, 31)), .06, .1)) * .9
+    dist = np.sqrt(((f['lab'] - f['lab'].reshape(-1, 3).mean(0)) ** 2).sum(-1)).astype(np.float32)
+    yy, xx = np.mgrid[-1:1:s.shape[0] * 1j, -1:1:s.shape[1] * 1j]
+    sal = gb(dist, 6) * gb(std, 6) * np.exp(-(xx ** 2 + yy ** 2) * 1.2).astype(np.float32)
+    o['subjek'] = sstep(sal, float(np.percentile(sal, 94)), float(np.percentile(sal, 99))) * .5
+    return o
+
+
+def tonal(f):
+    hi = np.maximum(sstep(f['v'], .91, .975), sstep(f['ev'], 3.0, 4.0) * sstep(f['v'], .72, .85))
+    sh = sstep(-f['ev'], .8, 1.8) * (1 - sstep(f['v'], .3, .48))
+    return {'cahaya': hi, 'bayangan': sh}
+
+
+def from_model(cls, f, o):
+    """objek dari model menimpa tebakan aturan"""
+    veh = np.isin(cls, VOC_VEH); person = cls == 15; plant = cls == 16; obj = np.isin(cls, VOC_OBJ); glass = cls == 20
+    any_ = veh | person | plant | obj | glass
+    for k in o:
+        o[k] = o[k] * (~any_)
+    skin = (f['cr'] >= 137) & (f['cr'] <= 173) & (f['cb'] >= 80) & (f['cb'] <= 128) & (f['v'] > .25)
+    o['kendaraan'] = veh.astype(np.float32)
+    o['kulit'] = np.maximum(o.get('kulit', 0) * (~any_), (person & skin).astype(np.float32))
+    o['pakaian'] = np.maximum(o.get('pakaian', 0) * (~any_), (person & ~skin).astype(np.float32))
+    o['bunga'] = np.maximum(o.get('bunga', 0), plant.astype(np.float32))
+    o['subjek'] = np.maximum(o.get('subjek', 0), obj.astype(np.float32))
+    o['kaca'] = np.maximum(o.get('kaca', 0), glass.astype(np.float32))
+
+
+def build_maps(base, ylin, mode):
+    """-> (masks {kunci: float32 h x w}, teks status). Material saling eksklusif; cahaya/bayangan lapisan terpisah."""
+    f = features(base, ylin); h, w = f['g'].shape
+    zero = lambda: np.zeros((h, w), np.float32)
+    cls = None; why = ''
+    if mode in (2, 3):
+        try:
+            cls = tflite_classes(base)
+        except Exception as e:
+            why = str(e)[:200]; log('TFLite TIDAK dipakai, alasan: ' + why)
+    if mode == 2 and cls is None:
+        return {k: zero() for k in KEYS}, 'TFLite GAGAL -> netral (tanpa perlakuan): ' + why
+    o = rules(f) if mode in (1, 3) else {k: zero() for k in KEYS if k not in TONAL}
+    for k in KEYS:
+        if k not in TONAL and k not in o: o[k] = zero()
+    if cls is not None:
+        from_model(cls, f, o)
+    names = [k for k in KEYS if k not in TONAL]
+    st = np.stack([o[k] for k in names]).astype(np.float32)
+    best = np.argmax(st, 0); top = st.max(0)
+    guide = f['g'].astype(np.float32)
+    masks = {}
+    for i, k in enumerate(names):
+        m = ((best == i) & (top > .35)).astype(np.float32)
+        if m.any(): m = np.clip(R.guided(guide, m, 6, .02 ** 2), 0, 1).astype(np.float32)
+        masks[k] = m
+    t = tonal(f)
+    if 'langit' in masks:                                                    # langit terang biasa bukan 'cahaya kuat', kecuali hampir clip
+        t['cahaya'] = t['cahaya'] * (1 - masks['langit'] * (1 - sstep(f['v'], .965, .995)))
+    for k in TONAL:
+        masks[k] = np.clip(R.guided(guide, t[k].astype(np.float32), 6, .03 ** 2), 0, 1).astype(np.float32)
+    status = {1: 'Aturan bawaan', 2: 'TFLite (objek dari model + cahaya/bayangan)',
+              3: 'Otomatis: TFLite + aturan' if cls is not None else 'Otomatis: jatuh ke aturan (%s)' % why}[mode]
+    return masks, status
+
+
+# ------------------------------------------------------------------ sesi
+def ensure():
+    """mask untuk sesi Studio sekarang (dihitung ulang bila mode berubah). None = mode Off / gagal"""
+    global STATUS
+    mode, _ = cfg()
+    S = R._S
+    if 'proxy' not in S: return None
+    key = (id(S['proxy']), mode)
+    if C.get('key') == key: return C.get('val')
+    C.clear(); C['key'] = key; C['val'] = None
+    if mode == 0:
+        STATUS = 'Off: tanpa segmentasi dan perlakuan area'; log('semantic: mode Off'); return None
+    try:
+        t = time.time()
+        p = dict(R.DEFAULTS)
+        lin = R.cam_to_lin(S['proxy'], p)
+        base = np.clip(ORIG(lin, p, {}, full=False), 0, 1).astype(np.float32)
+        masks, status = build_maps(base, np.clip(R.lum(lin), 0, None), mode)
+        pct = {k: 100 * float(m.mean()) for k, m in masks.items()}
+        STATUS = status
+        log('semantic: mode %s | aktif: %s | %.1f s' % (MODES[mode], status, time.time() - t))
+        log('area: ' + ', '.join('%s %.1f%%' % (k, pct[k]) for k in KEYS if pct[k] >= .05))
+        h, w = base.shape[:2]
+        pm = [np.ones((h, w), np.float32)] + [np.zeros((h, w), np.float32) for _ in range(4)]
+        for k, _, _, par in CATS:
+            if k in TONAL: continue
+            pm[0] += masks[k] * (par[0] - 1)
+            for j in range(1, 5): pm[j] += masks[k] * par[j]
+        sat, det, hl, cnr, lnr = pm
+        hi, sh = masks['cahaya'], masks['bayangan']
+        P = {k: par for k, _, _, par in CATS}
+        sat *= (1 + (P['cahaya'][0] - 1) * hi) * (1 + (P['bayangan'][0] - 1) * sh)
+        hl = np.maximum(hl, hi * P['cahaya'][2])
+        cnr = np.maximum(cnr, np.maximum(sh * P['bayangan'][3], hi * P['cahaya'][3]))
+        lnr = np.maximum(lnr, sh * P['bayangan'][4])
+        det = det * (1 - .8 * sh) * (1 - hi)
+        halo = np.clip(gb(hi, 14) * 2.0, 0, 1) * (1 - hi)                   # pendar di sekitar sumber terang
+        if mode == 2 and status.startswith('TFLite GAGAL'): return None
+        C['val'] = dict(masks=masks, pct=pct, par=[m.astype(np.float32) for m in (sat, det, hl, cnr, lnr, halo)], size=(w, h))
+    except Exception as e:
+        STATUS = 'gagal: %s' % str(e)[:160]
+        log('semantic GAGAL (%s): gambar tanpa perlakuan area' % str(e)[:200])
+    return C['val']
+
+
+def region(m, size, shape):
+    """ambil wilayah CTX dari peta proxy, seukuran gambar yang dirender"""
+    h, w = shape[:2]
+    if CTX is None or CTX[0] == 'full':
+        return cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+    _, X0, Y0, X1, Y1, Ww, Hh = CTX
+    if (X1 - X0, Y1 - Y0) != (w, h): raise ValueError('wilayah 100%% tidak cocok (%dx%d vs %dx%d)' % (w, h, X1 - X0, Y1 - Y0))
+    sx, sy = size[0] / float(Ww), size[1] / float(Hh)
+    M = np.float32([[sx, 0, (X0 + .5) * sx - .5], [0, sy, (Y0 + .5) * sy - .5]])
+    return cv2.warpAffine(m, M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+
+
+def treat(e, d, full):
+    sat, det, hl, cnr, lnr, halo = [region(m, d['size'], e.shape) * 1.0 for m in d['par']]
     s = STRENGTH
-    ycc = cv2.cvtColor(np.clip(e, 0, 1).astype(np.float32), cv2.COLOR_RGB2YCrCb); Y = ycc[..., 0].copy()
-    d = Y - H.guided(Y, Y, max(2, int(.003 * max(h, w))), .02 ** 2)                    # detail / serat, ber-coring
-    tau = max(1.5 * float(np.median(np.abs(d[::6, ::6]))), .004)
-    Y2 = Y + s * det * H.core(d, tau) * ss(Y / .15)
-    if full:                                                                             # ketajaman mikro dengan anti-halo
-        fine = H.core(Y - cv2.GaussianBlur(Y, (0, 0), .8), tau)
-        k = np.ones((3, 3), np.uint8); lo = cv2.erode(Y, k); hi = cv2.dilate(Y, k)
-        Y2 = np.clip(Y2 + s * .35 * fine * ss(Y / .15), np.minimum(lo, Y2), np.maximum(hi, Y2))
-    sc = max(1, max(h, w) // 300)                                                        # bloom: cahaya terang yang melebar
-    sm = cv2.resize(Y, (max(w // sc, 1), max(h // sc, 1)), interpolation=cv2.INTER_AREA)
-    glow = cv2.resize(cv2.GaussianBlur(np.maximum(sm - .82, 0), (0, 0), 8), (w, h))
-    Y2 = Y2 - s * .6 * glow * (1 - ss((Y - .6) / .25)) * ss(Y2 / .25)
-    Y2 = Y2 - s * hl * np.clip(Y2 - .8, 0, .2) ** 2 / .4                                  # gulung highlight (monoton)
-    var = s * .08 * leaf * np.clip((cv2.GaussianBlur(Y, (0, 0), 2) - cv2.GaussianBlur(Y, (0, 0), 12)) * 8, -1, 1)
-    k = 1 + s * (sat - 1)
-    ycc[..., 0] = np.clip(Y2, 0, 1)
-    ycc[..., 1] = .5 + (ycc[..., 1] - .5) * k + var * .06                                # daun: variasi hangat/sejuk halus
-    ycc[..., 2] = .5 + (ycc[..., 2] - .5) * k - var * .06
-    out = np.maximum(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0)
-    mx = out.max(-1); knee = .90
-    new = np.where(mx > knee, knee + .095 * (1 - np.exp(-(mx - knee) / .095)), mx)       # bahu: rasio RGB tetap
-    out *= (1 + s * (new / np.maximum(mx, 1e-6) - 1))[..., None]
-    out = np.clip(out, 0, 1).astype(np.float32)
-    if full: P('perlakuan area: %.1f s | luma min %.3f max %.3f mean %.3f' % (time.time() - t0, Y2.min(), Y2.max(), Y2.mean()))
-    return out
+    ycc = cv2.cvtColor(np.clip(e, 0, 1).astype(np.float32), cv2.COLOR_RGB2YCrCb)
+    Y = ycc[..., 0].copy()
+    sg = 2.0 if full else 1.0
+    for c in (1, 2):
+        ch = ycc[..., c]
+        ch = ch + s * np.clip(cnr, 0, 1) * (gb(ch, 2 * sg) - ch)
+        ycc[..., c] = .5 + (ch - .5) * (1 + s * (sat - 1))
+    if full and float(lnr.max()) > .01:
+        Y += s * np.clip(lnr, 0, 1) * (R.guided(Y, Y, 3, .025 ** 2) - Y)
+    if full:
+        x = Y - gb(Y, 1.2)
+        tau = max(float(np.median(np.abs(x[::4, ::4]))) * 2.0, .004)          # setara noise: tidak dikuatkan
+        x = x * sstep(np.abs(x), .5 * tau, 2 * tau)
+        k = np.ones((3, 3), np.uint8); lo = cv2.erode(Y, k); hh = cv2.dilate(Y, k); mg = .1 * (hh - lo)
+        Y = np.clip(Y + s * det * x, lo - mg, hh + mg)                        # anti-halo
+    Y -= s * .06 * halo * sstep(Y, .08, .3) * (1 - sstep(Y, .75, .95))        # redam pendar (bloom)
+    knee = .78
+    Y = np.where(Y > knee, knee + (Y - knee) * (1 - .3 * s * np.clip(hl, 0, 1)), Y)
+    ycc[..., 0] = np.clip(Y, 0, 1)
+    out = np.clip(cv2.cvtColor(ycc.astype(np.float32), cv2.COLOR_YCrCb2RGB), 0, 1)
+    mx = out.max(-1)
+    soft = np.where(mx > .94, .94 + .055 * np.tanh((mx - .94) / .055), mx)    # bahu anti-clipping
+    return (out * (soft / np.maximum(mx, 1e-6))[..., None]).astype(np.float32)
 
 
-def install(H):
-    if getattr(H, '_areas', False): return
-    H._areas = True
-    o_open, o_render, o_crop = H.open_dng, H.render_img, H.crop
+def overlay(e, d):
+    out = np.clip(e, 0, 1).astype(np.float32).copy()
+    h, w = out.shape[:2]
+    get = lambda k: np.clip(region(d['masks'][k], d['size'], out.shape), 0, 1)[..., None]
+    col = {k: np.array(c, np.float32) / 255 for k, _, c, _ in CATS}
+    for k in KEYS:
+        if k in TONAL: continue
+        m = get(k)
+        out += .55 * m * (col[k] - out)
+    yy, xx = np.mgrid[0:h, 0:w]
+    stripe = (((xx + yy) % 12) < 4)[..., None]
+    out += get('bayangan') * stripe * .85 * (col['bayangan'] - out)          # bayangan: arsir di atas material
+    out += .7 * get('cahaya') * (col['cahaya'] - out)
+    return out.astype(np.float32)
 
-    def open_dng(path, scale=1.0):
-        o_open(path, scale)
-        if STRENGTH <= 0: return
+
+def legend(width, d):
+    cols = 3; rows = (len(CATS) + cols - 1) // cols
+    img = np.zeros((rows * 30 + 40, width, 3), np.uint8)   # putText butuh uint8
+    cv2.putText(img, 'arsir = bayangan', (10, rows * 30 + 28), cv2.FONT_HERSHEY_SIMPLEX, .55, (200, 200, 200), 1, cv2.LINE_AA)
+    for i, (k, name, c, _) in enumerate(CATS):
+        x = (i % cols) * (width // cols) + 10; y = (i // cols) * 30 + 8
+        cv2.rectangle(img, (x, y), (x + 20, y + 20), c, -1)
+        pc = d['pct'][k] if d else 0
+        cv2.putText(img, '%s %.1f%%' % (name, pc), (x + 28, y + 16), cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 255, 255), 1, cv2.LINE_AA)
+    return img.astype(np.float32) / 255
+
+
+def debug(js, out_jpg, out_txt):
+    """panel: tanpa perlakuan | dengan perlakuan | overlay, + legenda; catatan teks terpisah. Tidak menyentuh hasil utama."""
+    mode, _ = cfg()
+    d = ensure()
+    p = R.params(js); G = R._globals(p)
+    plain = np.clip(ORIG(R.cam_to_lin(R._S['proxy'], p), p, G, full=False), 0, 1).astype(np.float32)
+    done = treat(plain, d, False) if d else plain
+    ov = overlay(done, d) if d else plain
+    h = plain.shape[0]; gap = np.zeros((h, 6, 3), np.float32)
+    panel = np.concatenate([plain, gap, done, gap, ov], 1)
+    top = np.zeros((36, panel.shape[1], 3), np.uint8)
+    cv2.putText(top, 'tanpa perlakuan | dengan perlakuan | overlay  -  mode %s' % MODES[mode], (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX, .65, (255, 255, 255), 1, cv2.LINE_AA)
+    R.write_jpg(np.concatenate([top.astype(np.float32) / 255, panel, legend(panel.shape[1], d)], 0), out_jpg, 92)
+    with open(out_txt, 'w') as f:
+        f.write('mode: %s\naktif: %s\nukuran penuh: %dx%d\n' % (MODES[mode], STATUS, R._S['cam'].shape[1], R._S['cam'].shape[0]))
+        if d: f.write(''.join('%s: %.2f%%\n' % (n, d['pct'][k]) for k, n, _, _ in CATS))
+        f.write('parameter: %s\n' % js)
+
+
+def install(mod):
+    global R
+    R = mod
+    if getattr(mod, '_areas_on', False): return
+    mod._areas_on = True
+    o_render, o_open, o_close, o_prev, o_crop, o_save, o_glob = (mod.render_img, mod.open_dng, mod.close, mod.preview,
+                                                                 mod.crop, mod.save, mod._globals)
+
+    def render_img(x, p, G, full=False, r=None, H=None):
+        e = o_render(x, p, G, full=full, r=r, H=H)
+        if CTX is None: return e
+        d = C.get('val')
+        if d is None or cfg()[0] == 0: return e
         try:
-            p = H.params(''); G = H._globals(p)
-            e = o_render(H.cam_to_lin(H._S['proxy'], p), p, G, full=False)
-            if not np.isfinite(e).all(): raise RuntimeError('pratinjau berisi NaN')
-            H._S['areas'] = build_maps(H, e, tflite(np.clip(e, 0, 1)))
-        except Exception as ex:
-            P('perlakuan area dimatikan untuk foto ini: %s' % str(ex)[:160])
-
-    def render_img(x, p, G, full=False, r=None, H_=None, **kw):
-        e = o_render(x, p, G, full=full, r=r, H=kw.get('H', H_))
-        maps = H._S.get('areas')
-        if maps is None or STRENGTH <= 0: return e
-        try:
-            out = treat(H, e, maps, full, H._S.get('win'))
-            if not np.isfinite(out).all(): raise RuntimeError('hasil NaN')
+            out = treat(e, d, full)
+            if cfg()[1] and not C.get('saving'): out = overlay(out, d)
             return out
         except Exception as ex:
-            P('perlakuan area FALLBACK (gambar tanpa perlakuan): %s' % str(ex)[:160]); return e
+            log('perlakuan area gagal (%s): gambar tanpa perlakuan' % str(ex)[:160]); return e
+
+    def with_ctx(ctx, fn, *a, **k):
+        global CTX
+        CTX = ctx
+        try: return fn(*a, **k)
+        finally: CTX = None
+
+    def open_dng(path, scale=1.0):
+        C.clear()
+        r = o_open(path, scale)
+        ensure()
+        return r
+
+    def close():
+        C.clear()
+        return o_close()
+
+    def _globals(p):
+        global CTX
+        old, CTX = CTX, None
+        try: return o_glob(p)
+        finally: CTX = old
+
+    def preview(js, out):
+        ensure()
+        return with_ctx(('full',), o_prev, js, out)
 
     def crop(js, fx, fy, out, size=900, margin=96):
-        Hh, Ww = H._S['cam'].shape[:2]                                                   # sama dengan jendela di hdr_render.crop
+        ensure()
+        Hh, Ww = mod._S['cam'].shape[:2]
         x0 = int(np.clip(int(fx * Ww) - size // 2, 0, max(Ww - size, 0))); y0 = int(np.clip(int(fy * Hh) - size // 2, 0, max(Hh - size, 0)))
-        X0, Y0, X1, Y1 = max(0, x0 - margin), max(0, y0 - margin), min(Ww, x0 + size + margin), min(Hh, y0 + size + margin)
-        H._S['win'] = ((Y1 - Y0, X1 - X0), (X0 / Ww, Y0 / Hh, X1 / Ww, Y1 / Hh))
-        try: return o_crop(js, fx, fy, out, size, margin)
-        finally: H._S.pop('win', None)
+        box = ('crop', max(0, x0 - margin), max(0, y0 - margin), min(Ww, x0 + size + margin), min(Hh, y0 + size + margin), Ww, Hh)
+        return with_ctx(box, o_crop, js, fx, fy, out, size, margin)
 
-    H.open_dng, H.render_img, H.crop = open_dng, render_img, crop
+    def save(js, out):
+        ensure(); C['saving'] = True
+        try: return with_ctx(('full',), o_save, js, out)
+        finally: C['saving'] = False
+
+    global ORIG
+    ORIG = o_render
+    mod.render_img, mod.open_dng, mod.close, mod.preview, mod.crop, mod.save, mod._globals = render_img, open_dng, close, preview, crop, save, _globals

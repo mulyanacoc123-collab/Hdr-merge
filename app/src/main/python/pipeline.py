@@ -2,7 +2,7 @@
 import traceback, os, glob, shutil, tempfile
 import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles, areas
 
-areas.install(hdr_render)   # v28: menggantikan semantic.install (v27)
+areas.install(hdr_render)
 
 _log_path = None
 
@@ -15,25 +15,11 @@ def _log(msg):
 def _setup(log_path):
     global _log_path
     _log_path = log_path
-    os.makedirs(tempfile.gettempdir(), exist_ok=True)   # v29: 'Bersihkan data sementara' ikut menghapus cache/chaquopy/tmp
     hdr_merge.LOG = _log
     hdr_render.LOG = _log
     hdr_merge_linear.LOG = _log
     camera_raw.LOG = _log
     ai_tiles.LOG = _log
-    areas.LOG = _log
-
-
-def _clean_mm():
-    """v29: sisa frame sementara merge yang gagal (ratusan MB) langsung dibuang"""
-    for d in glob.glob(os.path.join(tempfile.gettempdir(), 'mm_*')):
-        shutil.rmtree(d, ignore_errors=True)
-
-
-def _space(frames):
-    """v29: perkiraan kasar untuk 3200x2400: ~95 MB per frame + 150 MB"""
-    free = shutil.disk_usage(tempfile.gettempdir()).free // 1000000; need = 95 * frames + 150
-    _log('ruang kosong %d MB, perkiraan kebutuhan merge %d frame: %d MB%s' % (free, frames, need, '' if free >= need else '  <-- KURANG: kosongkan penyimpanan HP'))
 
 
 def _safe(fn, *a):
@@ -45,11 +31,28 @@ def _safe(fn, *a):
         return 'ERROR'
 
 
+def _tmp_ready():
+    """v29: folder sementara Chaquopy bisa hilang; buat ulang dan catat ruang kosong"""
+    d = tempfile.gettempdir()
+    try:
+        os.makedirs(d, exist_ok=True)
+        _log('ruang kosong: %.0f MB' % (shutil.disk_usage(d).free / 1e6))
+    except Exception as e:
+        _log('folder sementara bermasalah: %r' % (e,))
+
+
+def _tmp_clean():
+    for d in glob.glob(os.path.join(tempfile.gettempdir(), 'mm_*')):
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def merge(frames_dir, out_dng, log_path):
     _setup(log_path)
-    _space(len(glob.glob(os.path.join(frames_dir, '**', '*.dng'), recursive=True)))
-    try: return _safe(hdr_merge.merge, frames_dir, out_dng)
-    finally: _clean_mm()
+    _tmp_ready()
+    try:
+        return _safe(hdr_merge.merge, frames_dir, out_dng)
+    finally:
+        _tmp_clean()
 
 
 def studio_open(dng, log_path, scale=1.0, ai_cfg=''):
@@ -70,6 +73,15 @@ def studio_save(params_json, out_jpg):
     return _safe(hdr_render.save, params_json, out_jpg)
 
 
+def studio_debug(params_json, out_jpg, out_txt):
+    """overlay area + perbandingan sebagai berkas terpisah"""
+    return _safe(areas.debug, params_json, out_jpg, out_txt)
+
+
+def semantic_status():
+    return areas.STATUS
+
+
 def studio_auto_wb():
     return _safe(hdr_render.auto_wb)
 
@@ -77,9 +89,11 @@ def studio_auto_wb():
 def cam_process(burst_dir, out_dng, out_jpg, params_json, scale, log_path, ai_cfg=''):
     """kamera: frame RAW mentah -> DNG -> merge -> JPEG dengan preset"""
     _setup(log_path)
-    _space(len(glob.glob(os.path.join(burst_dir, '*.raw'))))
-    try: return _safe(camera_raw.process, burst_dir, out_dng, out_jpg, params_json, float(scale), ai_cfg)
-    finally: _clean_mm()
+    _tmp_ready()
+    try:
+        return _safe(camera_raw.process, burst_dir, out_dng, out_jpg, params_json, float(scale), ai_cfg)
+    finally:
+        _tmp_clean()
 
 
 def cam_diag(diag_dir, small_zip, full_zip, log_path):

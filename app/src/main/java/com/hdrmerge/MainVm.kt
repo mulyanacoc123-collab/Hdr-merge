@@ -154,6 +154,14 @@ fun presetFromJson(text: String, fallbackName: String): Preset? = runCatching {
     else Preset(o.optString("name", "").trim().ifEmpty { fallbackName }.take(40), vals, user = true)
 }.getOrNull()
 
+/** mode semantic tuning (urutan = angka di areas.py) dan warna overlay (harus sama dengan CATS di areas.py) */
+val SEM_MODES = listOf("Off", "Aturan bawaan", "TFLite", "Otomatis")
+val SEM_LEGEND: List<Pair<String, Long>> = listOf(
+    "Langit" to 0xFF008CFF, "Daun" to 0xFF00C800, "Bebatuan" to 0xFF8C8C8C, "Tanah" to 0xFF965A1E, "Air" to 0xFF00FFFF, "Tembok" to 0xFFF0E1A0,
+    "Kulit" to 0xFFFFAA8C, "Kayu" to 0xFFC88200, "Kendaraan" to 0xFFFF0000, "Cahaya kuat" to 0xFFFFFF00, "Bayangan (arsir)" to 0xFF5A00A0,
+    "Jalan/aspal" to 0xFF3C3C6E, "Lantai indoor" to 0xFFB4B450, "Pakaian/kain" to 0xFFFF00C8, "Bangunan/atap" to 0xFFFF7800,
+    "Bunga/semak" to 0xFF96FF00, "Kaca/mengkilap" to 0xFFAADCFF, "Subjek/objek" to 0xFFFFFFFF)
+
 /** UI state + jobs: (0) merge frames -> HDR DNG, (1) pick an existing merged DNG; both can open the JPEG studio (live preview). */
 class MainVm(private val app: Application) : AndroidViewModel(app) {
     internal val pyDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()   // Python calls run one at a time
@@ -307,6 +315,54 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     }
 
     init { aiLoadCfg() }                                       // setelah semua properti AI dideklarasikan
+
+    // ---- semantic tuning: pilihan ditulis ke files/sem.json, dibaca areas.py setiap render
+    var semMode by mutableIntStateOf(3)
+    var semOverlay by mutableStateOf(false)
+    var semInfo by mutableStateOf("")
+
+    private fun semWrite() {
+        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay) }.toString()) }
+    }
+
+    init {
+        runCatching { semMode = JSONObject(File(app.filesDir, "sem.json").readText()).optInt("mode", 3).coerceIn(0, 3) }
+        semWrite()                                              // overlay selalu mulai mati
+    }
+
+    private fun semRefresh() {
+        semWrite()
+        if (!studioOn) return
+        refreshDefault(); requestPreview(0)
+        viewModelScope.launch {                                 // antre sesudah render di dispatcher Python yang sama
+            delay(300)
+            semInfo = withContext(pyDispatcher) { runCatching { Python.getInstance().getModule("pipeline").callAttr("semantic_status").toString() }.getOrDefault("") }
+        }
+    }
+
+    fun chooseSem(m: Int) { semMode = m; semRefresh() }
+    fun toggleSemOverlay(on: Boolean) { semOverlay = on; semRefresh() }
+
+    fun saveSemDebug() {
+        if (saving || !studioOn) return
+        saving = true
+        val lf = logFile()
+        viewModelScope.launch {
+            val result = withContext(pyDispatcher) {
+                runCatching {
+                    val jpg = File(app.cacheDir, "sem_debug.jpg"); val txt = File(app.cacheDir, "sem_debug.txt")
+                    val r = Python.getInstance().getModule("pipeline").callAttr("studio_debug", json(vals), jpg.absolutePath, txt.absolutePath).toString()
+                    check(r == "OK") { "simpan debug gagal, lihat log" }
+                    val tag = "HDR_${stamp}_area_${SimpleDateFormat("HHmmss", Locale.US).format(Date())}"
+                    val out = listOf(export(jpg, "$tag.jpg", "image/jpeg"), export(txt, "$tag.txt", "text/plain"))
+                    jpg.delete(); txt.delete(); out
+                }
+            }
+            log = runCatching { lf.readText() }.getOrDefault(log)
+            result.onSuccess { saved = saved + it }.onFailure { log += "\nGALAT: ${it.message}" }
+            saving = false
+        }
+    }
 
     // kamera (v15)
     var cameraOn by mutableStateOf(false)
