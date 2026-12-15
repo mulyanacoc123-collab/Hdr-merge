@@ -1,8 +1,10 @@
 """entry points called from Kotlin (Chaquopy). Progress lines are appended to a log file that the UI polls."""
 import traceback, os, glob, shutil, tempfile
-import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles, areas, detail
+import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles, areas, detail, fixes, mergefix
 import gc
 
+fixes.install(hdr_render)           # v32: denoise tanpa posterisasi
+mergefix.install(hdr_merge, hdr_merge_linear)    # v32: denoise sebelum dipotong 16-bit
 detail.install(hdr_render)          # harus sebelum areas (overlay area paling akhir)
 areas.install(hdr_render)
 

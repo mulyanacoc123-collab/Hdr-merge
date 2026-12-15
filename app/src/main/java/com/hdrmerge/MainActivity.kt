@@ -325,6 +325,10 @@ private fun SemPanel(vm: MainVm) {
             }
         }
     }
+    Text("Denoise saat merge:", fontSize = 12.sp)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(0f to "Mati", 0.6f to "Lembut", 1f to "Normal", 1.5f to "Kuat").forEach { (v, n) -> FilterChip(vm.mergeDn == v, { vm.chooseMergeDn(v) }, { Text(n) }) }
+    }
     OutlinedButton({ vm.saveSemDebug() }, enabled = !vm.saving) { Text("Simpan overlay/debug (berkas terpisah)") }
 }
 

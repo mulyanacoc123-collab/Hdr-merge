@@ -330,13 +330,14 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     var semMode by mutableIntStateOf(3)
     var semOverlay by mutableStateOf(false)
     var semInfo by mutableStateOf("")
+    var mergeDn by mutableStateOf(1f)                          // denoise saat merge: 0 mati, 0,6 lembut, 1 normal, 1,5 kuat
 
     private fun semWrite() {
-        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay) }.toString()) }
+        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay); put("mf", mergeDn.toDouble()) }.toString()) }
     }
 
     init {
-        runCatching { semMode = JSONObject(File(app.filesDir, "sem.json").readText()).optInt("mode", 3).coerceIn(0, 3) }
+        runCatching { val o = JSONObject(File(app.filesDir, "sem.json").readText()); semMode = o.optInt("mode", 3).coerceIn(0, 3); mergeDn = o.optDouble("mf", 1.0).toFloat() }
         semWrite()                                              // overlay selalu mulai mati
     }
 
@@ -350,6 +351,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun chooseMergeDn(v: Float) { mergeDn = v; semWrite() }
     fun chooseSem(m: Int) { semMode = m; semRefresh() }
     fun toggleSemOverlay(on: Boolean) { semOverlay = on; semRefresh() }
 

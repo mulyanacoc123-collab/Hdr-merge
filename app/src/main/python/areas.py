@@ -121,7 +121,8 @@ def rules(f):
     h, s, v, std, coh, ev, y = [f[k] for k in ('h', 's', 'v', 'std', 'coh', 'ev', 'y')]
     smooth = 1 - sstep(std, .025, .06); rough = sstep(std, .04, .09); low = 1 - sstep(s, .18, .32)
     o = {}
-    sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .78, .9)) * sstep(v, .45, .6) * smooth * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
+    bluish = sstep(f['cb'].astype(np.float32) - f['cr'].astype(np.float32), 4, 12)                  # langit condong biru; kain/abu-abu netral tidak
+    sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .88, .95) * np.maximum(bluish, sstep(ev, 2.0, 3.0))) * sstep(v, .45, .6) * smooth * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
     o['langit'] = connected(sky, 'top', .004)
     green = hue(f, 65, 165) * sstep(s, .18, .3) * sstep(v, .08, .16)
     o['daun'] = green * sstep(std, .012, .03)
@@ -131,20 +132,25 @@ def rules(f):
     skin = sstep(f['cr'].astype(np.float32), 136, 142) * (1 - sstep(f['cr'].astype(np.float32), 168, 176)) * \
         sstep(f['cb'].astype(np.float32), 78, 86) * (1 - sstep(f['cb'].astype(np.float32), 122, 130))
     skin = skin * sstep(v, .3, .45) * sstep(s, .18, .28) * (1 - sstep(s, .55, .7)) * (1 - sstep(std, .03, .06))
-    o['kulit'] = skin * (1 - sstep(cv2.blur((skin > .5).astype(np.float32), (101, 101)), .25, .45))     # bidang luas = bukan kulit
+    sm = cv2.morphologyEx((skin > .5).astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n_, lb_, st_, _ = cv2.connectedComponentsWithStats(sm, 8); okk = np.zeros(skin.shape, np.float32)
+    for i in range(1, n_):                                                  # kayu / tembok berwarna kulit = komponen besar: ditolak
+        fr = st_[i, cv2.CC_STAT_AREA] / float(sm.size)
+        if .002 < fr < .02: okk[lb_ == i] = 1                              # wajah/tangan kecil; pintu kayu (> 2%) ditolak
+    o['kulit'] = skin * okk
     below = cv2.warpAffine((o['kulit'] > .5).astype(np.float32), np.float32([[1, 0, 0], [0, 1, 24]]), (s.shape[1], s.shape[0]))
     o['pakaian'] = cv2.dilate(below, np.ones((31, 31), np.uint8)) * (1 - skin) * (1 - sstep(std, .08, .12)) * .6
     brown = hue(f, 12, 42, 6) * sstep(s, .22, .34) * (1 - sstep(s, .75, .85)) * sstep(v, .1, .18) * (1 - sstep(v, .72, .85))
-    o['kayu'] = brown * sstep(coh, .35, .55) * sstep(std, .015, .03)
+    o['kayu'] = brown * np.maximum(sstep(coh, .3, .5) * sstep(std, .015, .03), (1 - sstep(std, .05, .09)) * sstep(std, .008, .02) * .8)   # papan polos juga kayu
     o['tanah'] = brown * (1 - sstep(coh, .3, .5)) * sstep(std, .02, .04) * sstep(y, .5, .65)
-    ground = low * sstep(v, .06, .14) * (1 - sstep(v, .75, .9)) * (1 - sstep(std, .07, .11)) * sstep(y, .55, .7)
+    ground = low * sstep(v, .06, .14) * (1 - sstep(v, .93, .99)) * (1 - sstep(std, .12, .18)) * sstep(y, .5, .62)
     ground = connected(ground, 'bottom', .01)
     free = 1 - sstep(gb(ground, 3), .1, .4)                                  # tanah/jalan bukan kulit atau kain
     o['kulit'] = o['kulit'] * free; o['pakaian'] = o['pakaian'] * free
     indoor = float((o['langit'] > .35).mean()) < .01 and float((o['daun'] > .35).mean()) < .03
     o['lantai' if indoor else 'jalan'] = ground
     o['bangunan'] = sstep(coh, .45, .65) * sstep(std, .025, .05) * (1 - sstep(y, .65, .8)) * (1 - green) * .85
-    o['tembok'] = (1 - sstep(std, .035, .065)) * (1 - sstep(s, .4, .55)) * sstep(v, .2, .32) * sstep(y, .08, .2) * (1 - sstep(y, .75, .85)) * .7
+    o['tembok'] = (1 - sstep(std, .035, .065)) * (1 - sstep(s, .4, .55)) * sstep(v, .2, .32) * sstep(y, .08, .2) * (1 - sstep(y, .55, .7)) * .7                                  # tembok tidak di sepertiga bawah
     o['batu'] = low * rough * (1 - sstep(coh, .3, .5)) * sstep(v, .08, .16) * .65
     # air: sangat ketat (dulu banyak salah positif di bayangan): biru/toska, halus, lebar, bawah, langit terlihat
     water = hue(f, 175, 235) * sstep(s, .2, .32) * sstep(v, .3, .45) * smooth * sstep(y, .5, .62)
@@ -204,11 +210,13 @@ def build_maps(base, ylin, mode):
     names = [k for k in KEYS if k not in TONAL]
     st = np.stack([o[k] for k in names]).astype(np.float32)
     best = np.argmax(st, 0); top = st.max(0)
+    lab = np.where(top > .35, best, 255).astype(np.uint8)
+    lab = cv2.medianBlur(lab, 9)                                              # bintik dan lubang kecil hilang; batas lebih rata
     guide = f['g'].astype(np.float32)
     masks = {}
     for i, k in enumerate(names):
-        m = ((best == i) & (top > .35)).astype(np.float32)
-        if m.any(): m = np.clip(R.guided(guide, m, 6, .02 ** 2), 0, 1).astype(np.float32)
+        m = (lab == i).astype(np.float32)
+        if m.any(): m = np.clip(R.guided(guide, m, 8, .015 ** 2), 0, 1).astype(np.float32)   # tepi mengikuti tepi gambar, tidak bocor
         masks[k] = m
     t = tonal(f)
     if 'langit' in masks:                                                    # langit terang biasa bukan 'cahaya kuat', kecuali hampir clip

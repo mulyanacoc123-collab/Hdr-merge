@@ -82,6 +82,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var smartAe by mutableStateOf(true)                    // FOTO: rana/ISO diatur menurut scene
     var tripod by mutableStateOf(false)                    // HP disandarkan: rana boleh sampai 1/2 s
     var scene by mutableStateOf("")
+    var handCapMs by mutableFloatStateOf(66f)              // rana terpanjang saat dipegang tangan (ms)
+    val steady = Steady(app)
     var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
     var total by mutableIntStateOf(0)
     var focusPt by mutableStateOf<Pair<Float, Float>?>(null)
@@ -106,7 +108,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod, handCapMs) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { try { process(j) } finally { queue -= 1; if (queue <= 0) Proc.done(app, "cam") } } }
@@ -117,7 +119,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
                     val s = r.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: 0
                     val fd = r.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE)
                     val si = analyzeScene(engine.meterShot(), engine.hist, r.get(android.hardware.camera2.CaptureResult.LENS_APERTURE) ?: 0f)
-                    scene = si.label + if (si.noisy) " · rawan noise" else ""
+                    scene = si.label + (if (si.noisy) " · rawan noise" else "") + (if (steady.steady) " · HP stabil" else "")
                     meter = "ISO $s · ${if (e > 0) expStr(e) else "-"}" + if (fd != null && lens?.af == true) " · F %.1f".format(fd) else ""
                 }
                 delay(500)
@@ -131,7 +133,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
         lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); brightEv = prefs.getFloat("brightEv", 2f)
         engine.nrOn = nrOn
-        smartAe = prefs.getBoolean("smartAe", true); tripod = prefs.getBoolean("tripod", false)
+        smartAe = prefs.getBoolean("smartAe", true); tripod = prefs.getBoolean("tripod", false); handCapMs = prefs.getFloat("handCap", 66f)
         lscOn = prefs.getBoolean("lscOn", true); antiVeil = prefs.getBoolean("antiVeil", true)
         engine.lscOn = lscOn; engine.antiVeil = antiVeil
         val pn = prefs.getString("preset", "") ?: ""
@@ -139,7 +141,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
 
     private fun saveSettings() {
-        prefs.edit().putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
+        prefs.edit().putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putFloat("handCap", handCapMs).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
             .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putBoolean("lscOn", lscOn).putBoolean("antiVeil", antiVeil).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
@@ -300,8 +302,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val info = analyzeScene(engine.meterShot(), engine.hist, engine.lastResult?.get(android.hardware.camera2.CaptureResult.LENS_APERTURE) ?: 0f)
         val night = if (mode != 2) 0 else (android.os.StatFs(app.filesDir.path).availableBytes / 200_000_000L).toInt().coerceIn(2, 10)     // ~200 MB ruang per frame agar aman
         val (shots, txt) = when {
-            mode == 2 -> planSmart(engine.meterShot(), info, l, tripod, night)
-            mode == 0 && smartAe && l.manual -> planSmart(engine.meterShot(), info, l, tripod)
+            mode == 2 -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, night, (maxOf(handCapMs, 100f) * 1e6f).toLong())
+            mode == 0 && smartAe && l.manual -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, 0, (handCapMs * 1e6f).toLong())
             mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, brightEv)
             proCenter == 0 -> planShutter(engine.meterShot(), proFrames, proStep, l, "AE")
             else -> planShutter(proShot(), proFrames, proStep, l, "Rana manual")

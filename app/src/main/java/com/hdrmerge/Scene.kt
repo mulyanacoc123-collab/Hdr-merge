@@ -28,11 +28,11 @@ fun analyzeScene(shot: Shot, hist: IntArray, aperture: Float): SceneInfo {
  * Smart AE: total cahaya (rana x ISO) dari AE dipertahankan, tetapi digeser ke rana lebih panjang + ISO lebih rendah.
  * Scene berpotensi noise: beberapa frame IDENTIK (dirata-rata saat merge) + frame gelap untuk sorotan.
  */
-fun planSmart(base: Shot, info: SceneInfo, l: LensInfo, tripod: Boolean, night: Int = 0): Pair<List<Shot>, String> {
+fun planSmart(base: Shot, info: SceneInfo, l: LensInfo, still: Boolean, night: Int = 0, capNs: Long = 66_000_000L): Pair<List<Shot>, String> {
     val noisy = info.noisy || night > 0
     var total = base.expNs.toDouble() * base.iso
     if (noisy && info.hi < 0.01f) total *= 1.41                                  // +0,5 EV bila sorotan masih longgar
-    val wanted = if (!noisy) 8_000_000L else if (tripod) 500_000_000L else 66_000_000L
+    val wanted = if (!noisy) 8_000_000L else if (still) (if (night > 0) 1_000_000_000L else 500_000_000L) else capNs
     val tMax = minOf(wanted, l.expMax).coerceAtLeast(l.expMin).toDouble()
     val t = (total / l.isoMin).coerceIn(l.expMin.toDouble(), tMax)
     val iso = (total / t).roundToInt().coerceIn(l.isoMin, l.isoMax)

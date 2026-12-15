@@ -87,8 +87,8 @@ fun CameraScreen(vm: MainVm) {
         val ol = object : OrientationEventListener(ctx) {
             override fun onOrientationChanged(o: Int) { if (o != ORIENTATION_UNKNOWN) cam.deviceDeg = ((o + 45) / 90 * 90) % 360 }
         }
-        ol.enable()
-        onDispose { ol.disable(); act?.requestedOrientation = old; cam.stop() }
+        ol.enable(); cam.steady.start()
+        onDispose { ol.disable(); cam.steady.stop(); act?.requestedOrientation = old; cam.stop() }
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -264,7 +264,15 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
             listOf(0f to "tidak", 1f to "+1 EV", 2f to "+2 EV", 4f to "+4 EV").forEach { (v, n) -> FilterChip(cam.brightEv == v, { cam.brightEv = v }, { Text(n, fontSize = 11.sp) }) }
         }
         Opt("Smart AE (FOTO): tahan ISO rendah menurut scene", cam.smartAe) { cam.smartAe = it }
-        Opt("HP disandarkan / tripod (rana sampai 1/2 s)", cam.tripod) { cam.tripod = it }
+        Opt("HP disandarkan / tripod (rana sampai 1/2 s; MALAM sampai 1 s). Otomatis aktif bila giroskop mendeteksi HP diam", cam.tripod) { cam.tripod = it }
+        Text("Rana terpanjang saat dipegang tangan (FOTO; MALAM minimal 1/10 s):", color = Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(33f to "1/30", 66f to "1/15", 125f to "1/8").forEach { (v, n) -> FilterChip(cam.handCapMs == v, { cam.handCapMs = v }, { Text(n, fontSize = 11.sp) }) }
+        }
+        Text("Denoise saat merge (menekan noise sebelum ditajamkan):", color = Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(0f to "Mati", 0.6f to "Lembut", 1f to "Normal", 1.5f to "Kuat").forEach { (v, n) -> FilterChip(vm.mergeDn == v, { vm.chooseMergeDn(v) }, { Text(n, fontSize = 11.sp) }) }
+        }
         Opt("Bunyi tit tiap frame tertangkap (jangan gerak sampai nada panjang)", cam.sound) { cam.sound = it }
         Opt("Pratinjau preset di viewfinder (warna & kurva saja)", cam.lutOn) { cam.lutOn = it }
         Opt("Hasil cepat (setengah resolusi)", cam.half) { cam.half = it }
