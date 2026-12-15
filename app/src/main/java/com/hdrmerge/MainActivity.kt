@@ -1,6 +1,10 @@
 package com.hdrmerge
 
+import android.app.Activity
 import android.content.Intent
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalContext
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
@@ -100,11 +104,17 @@ fun HdrApp(vm: MainVm = viewModel()) {
     val pickPreset = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.importPreset(u) }
     val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> vm.aiPick(us) }
     val note = vm.notice
+    val act = LocalContext.current as? Activity
+    val askNotif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) askNotif.launch("android.permission.POST_NOTIFICATIONS") }
     LaunchedEffect(note) { if (note != null) { delay(5000); if (vm.notice == note) vm.notice = null } }
 
     MaterialTheme(colorScheme = darkColorScheme()) {
         Surface(Modifier.fillMaxSize()) {
-            if (vm.cameraOn) CameraScreen(vm)
+            // selama ada pekerjaan, tombol kembali hanya mengecilkan aplikasi (activity tidak dihancurkan)
+            BackHandler(enabled = !vm.cameraOn && !vm.galleryOn && (vm.cam.queue > 0 || vm.running || vm.saving)) { act?.moveTaskToBack(true) }
+            if (vm.galleryOn) GalleryScreen(vm)
+            else if (vm.cameraOn) CameraScreen(vm)
             else Column(Modifier.fillMaxSize()) {
                 // preview tetap di atas (tidak ikut tergulung) saat studio aktif
                 if (vm.studioOn) StudioPreview(vm)
@@ -116,6 +126,7 @@ fun HdrApp(vm: MainVm = viewModel()) {
                     Button(vm::openCamera, enabled = !vm.running && !vm.saving, modifier = Modifier.fillMaxWidth()) {
                         Text(if (vm.cam.queue > 0) "📷  Kamera (${vm.cam.queue} foto diproses)" else "📷  Kamera")
                     }
+                    OutlinedButton({ vm.galleryOn = true }, modifier = Modifier.fillMaxWidth()) { Text("Galeri HdrMerge") }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(vm.mode == 0, { vm.mode = 0 }, { Text("Merge frame") }, enabled = !vm.running)
                         FilterChip(vm.mode == 1, { vm.mode = 1 }, { Text("Studio DNG → JPEG") }, enabled = !vm.running)
@@ -325,6 +336,7 @@ private fun AiPanel(vm: MainVm, onPickModel: () -> Unit) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(onPickModel, enabled = !vm.aiBusy) { Text("Pilih model (.onnx + .data / .zip)") }
         OutlinedButton({ vm.aiUseTestModel() }) { Text("Model uji") }
+        OutlinedButton({ vm.aiUseTestModel("restore_guided.onnx") }) { Text("Filter halus (ONNX)") }
         OutlinedButton({ vm.aiSelfTest() }, enabled = !vm.aiBusy && vm.aiModel.isNotEmpty()) { Text(if (vm.aiBusy) "Memuat…" else "Muat & uji") }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -79,6 +79,9 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var lscOn by mutableStateOf(true)                      // v24: koreksi lens shading dari peta kamera
     var antiVeil by mutableStateOf(true)                   // v24: anti-kabut saat merge
     var sound by mutableStateOf(true)                      // bunyi tit tiap frame tertangkap
+    var smartAe by mutableStateOf(true)                    // FOTO: rana/ISO diatur menurut scene
+    var tripod by mutableStateOf(false)                    // HP disandarkan: rana boleh sampai 1/2 s
+    var scene by mutableStateOf("")
     var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
     var total by mutableIntStateOf(0)
     var focusPt by mutableStateOf<Pair<Float, Float>?>(null)
@@ -103,16 +106,18 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod) }
                 .collect { saveSettings() }
         }
-        vm.viewModelScope.launch { for (j in jobs) { process(j); queue -= 1 } }
+        vm.viewModelScope.launch { for (j in jobs) { try { process(j) } finally { queue -= 1; if (queue <= 0) Proc.done(app, "cam") } } }
         vm.viewModelScope.launch {                         // info eksposur viewfinder
             while (isActive) {
                 engine.lastResult?.let { r ->
                     val e = r.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
                     val s = r.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: 0
                     val fd = r.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE)
+                    val si = analyzeScene(engine.meterShot(), engine.hist, r.get(android.hardware.camera2.CaptureResult.LENS_APERTURE) ?: 0f)
+                    scene = si.label + if (si.noisy) " · rawan noise" else ""
                     meter = "ISO $s · ${if (e > 0) expStr(e) else "-"}" + if (fd != null && lens?.af == true) " · F %.1f".format(fd) else ""
                 }
                 delay(500)
@@ -126,6 +131,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
         lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); brightEv = prefs.getFloat("brightEv", 2f)
         engine.nrOn = nrOn
+        smartAe = prefs.getBoolean("smartAe", true); tripod = prefs.getBoolean("tripod", false)
         lscOn = prefs.getBoolean("lscOn", true); antiVeil = prefs.getBoolean("antiVeil", true)
         engine.lscOn = lscOn; engine.antiVeil = antiVeil
         val pn = prefs.getString("preset", "") ?: ""
@@ -133,7 +139,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
 
     private fun saveSettings() {
-        prefs.edit().putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
+        prefs.edit().putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
             .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putBoolean("lscOn", lscOn).putBoolean("antiVeil", antiVeil).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
@@ -291,15 +297,23 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         capturing = true
         val stamp = stampNow()
         val dir = File(app.filesDir, "camera/burst_$stamp")
+        val info = analyzeScene(engine.meterShot(), engine.hist, engine.lastResult?.get(android.hardware.camera2.CaptureResult.LENS_APERTURE) ?: 0f)
+        val night = if (mode != 2) 0 else (android.os.StatFs(app.filesDir.path).availableBytes / 200_000_000L).toInt().coerceIn(2, 10)     // ~200 MB ruang per frame agar aman
         val (shots, txt) = when {
+            mode == 2 -> planSmart(engine.meterShot(), info, l, tripod, night)
+            mode == 0 && smartAe && l.manual -> planSmart(engine.meterShot(), info, l, tripod)
             mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, brightEv)
             proCenter == 0 -> planShutter(engine.meterShot(), proFrames, proStep, l, "AE")
             else -> planShutter(proShot(), proFrames, proStep, l, "Rana manual")
         }
         val pIdx = presetIdx
         val centerEv = if (mode == 1 && proCenter == 1) 0f else evComp                        // kecerahan hasil mengikuti eksposur pusat yang dipilih
-        val params = JSONObject().apply { vm.presetVals(pIdx).forEach { (k, v) -> put(k, v.toDouble()) }; put("ev", centerEv.toDouble()) }.toString()
-        log("POTRET ${if (mode == 1) "PRO-" + (if (proCenter == 0) "AE" else "RANA") else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")
+        val params = JSONObject().apply { vm.presetVals(pIdx).forEach { (k, v) -> put(k, v.toDouble()) }; put("ev", centerEv.toDouble())
+            if (mode != 1 && (mode == 2 || info.noisy)) {                 // scene rawan noise: redam bayangan walau preset tidak memintanya
+                put("nr_mg", maxOf(optDouble("nr_mg", 0.0), 1.0)); put("nr_mid", maxOf(optDouble("nr_mid", 0.0), 0.5))
+            }
+        }.toString()
+        log("POTRET ${if (mode == 1) "PRO-" + (if (proCenter == 0) "AE" else "RANA") else if (mode == 2) "MALAM" else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")
         log(txt)
         if (!l.manual) log("PERINGATAN: lensa tanpa kontrol manual -> semua frame memakai eksposur otomatis yang sama")
         vm.viewModelScope.launch {
@@ -328,11 +342,23 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         runCatching { j.save(att + 1) }
         log("PROSES ${j.dir.name} mulai (skala ${j.scale}, percobaan ${att + 1})")
         var seen = 0
+        var pct = 2
         fun pump() {                                                         // baris log Python langsung masuk log kamera
             val ls = runCatching { lf.readLines() }.getOrDefault(emptyList())
             for (k in seen until ls.size) log("  py: " + ls[k])
             if (ls.size > seen) status = "Proses (${(System.currentTimeMillis() - t0) / 1000} s): " + ls.last().trim().take(60)
             seen = maxOf(seen, ls.size)
+            val last = ls.lastOrNull()?.trim() ?: ""
+            val step = when {                                              // persen = perkiraan dari tahap di log
+                ls.any { it.startsWith("done:") } -> 95 to "menyimpan"
+                ls.any { it.startsWith("merge selesai") } -> 70 to "tuning, denoise, tajam"
+                ls.any { it.startsWith("wrote") } -> 65 to "menulis DNG"
+                ls.any { it.startsWith("reference frame") } -> 30 to "menyelaraskan & menggabung"
+                ls.any { it.startsWith("ingest selesai") } -> 20 to "merge"
+                else -> 5 to "membaca RAW"
+            }
+            pct = maxOf(pct, step.first)
+            if (last.isNotEmpty() || pct < 10) Proc.show(app, "cam", "${step.second} · antrean $queue", pct)
         }
         val poller = vm.viewModelScope.launch { while (isActive) { pump(); delay(700) } }
         val r = withContext(vm.pyDispatcher) {

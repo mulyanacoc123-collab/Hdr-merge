@@ -74,6 +74,16 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("dk_edge", "Tepi area (kiri = tegas / clipping, kanan = sangat halus)", 0f, 1f, 0.5f),
         Spec("dk_sat", "Saturasi area gelap", -1f, 1f, 0f),
     ),
+    "Penajaman lanjutan & noise bayangan (lihat di 100%)" to listOf(
+        Spec("s_micro", "Tajam detail mikro / tekstur halus", 0f, 3f, 0f),
+        Spec("s_edge", "Tajam tepi", 0f, 3f, 0f),
+        Spec("s_local", "Kontras lokal", 0f, 2f, 0f),
+        Spec("s_psh", "Lindungi bayangan dari penajaman", 0f, 1f, 0.6f),
+        Spec("s_phl", "Lindungi highlight dari penajaman", 0f, 1f, 0.5f),
+        Spec("s_noise", "Ambang noise (kanan = noise tidak ikut ditajamkan)", 0f, 4f, 1.5f),
+        Spec("nr_mg", "Redam magenta / noise warna bayangan", 0f, 2f, 0f),
+        Spec("nr_mid", "Redam noise terang pada gelap menengah", 0f, 1f, 0f),
+    ),
     "Lensa ultrawide (vignette)" to listOf(
         Spec("vig", "Koreksi vignette (terangkan sudut)", 0f, 4f, 0f),
         Spec("vig_shape", "Bentuk vignette (kiri = tengah, kanan = pinggir)", -1f, 1f, 0f),
@@ -89,7 +99,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("prot", "Lindungi area gelap dari dehaze/clarity/tekstur (0 = mati)", 0f, 1f, 0.85f),
         Spec("prot_th", "Batas area gelap yang dilindungi (kanan = lebih banyak)", 0.05f, 0.7f, 0.3f),
         Spec("texture", "Tekstur (detail halus)", -1.5f, 2.5f, 0f),
-        Spec("sharp", "Ketajaman", 0f, 3f, 1f),
+        Spec("sharp", "Ketajaman dasar", 0f, 5f, 1f),
         Spec("denoise", "Denoise terang", 0f, 3f, 1f),
         Spec("cdenoise", "Denoise warna (bintik pada warna jenuh)", 0f, 3f, 1f),
         Spec("defringe", "Defringe (garis warna di tepi)", 0f, 1f, 1f),
@@ -290,15 +300,15 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** model uji bawaan (hanya memburamkan sedikit): untuk memastikan rantai tile + ONNX Runtime bekerja di HP ini */
-    fun aiUseTestModel() {
+    fun aiUseTestModel(asset: String = "test_blur.onnx") {
         viewModelScope.launch {
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dst = File(File(aiDir(), "models").apply { mkdirs() }, "test_blur.onnx")
-                    app.assets.open("models/test_blur.onnx").use { i -> dst.outputStream().use { o -> i.copyTo(o) } }; dst.absolutePath
+                    val dst = File(File(aiDir(), "models").apply { mkdirs() }, asset)
+                    app.assets.open("models/$asset").use { i -> dst.outputStream().use { o -> i.copyTo(o) } }; dst.absolutePath
                 }
             }
-            r.onSuccess { aiModel = it; aiResidual = false; aiScale255 = false; aiSave(); aiStatus = "Model uji dipilih (bukan model AI sungguhan). Tekan \"Muat & uji\"." }.onFailure { aiStatus = "Gagal: ${it.message}" }
+            r.onSuccess { aiModel = it; aiResidual = false; aiScale255 = false; aiSave(); aiStatus = "$asset dipilih (filter bawaan, bukan AI terlatih). Tekan \"Muat & uji\"." }.onFailure { aiStatus = "Gagal: ${it.message}" }
         }
     }
 
@@ -366,6 +376,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     // kamera (v15)
     var cameraOn by mutableStateOf(false)
+    var galleryOn by mutableStateOf(false)
     val cam = CamCtl(this, app)
 
     fun openCamera() {
@@ -423,6 +434,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         running = true; saved = emptyList(); studioOn = false; preview = null; defaultPreview = null; crop = null; cropAt = null
         showDefault = false; preset = 0; vals = presetVals(0); saveCount = 0; log = ""
         val lf = logFile().apply { writeText("") }
+        Proc.show(app, "merge", "Merge / membuka DNG")
         viewModelScope.launch {
             val poller = launch { while (isActive) { log = runCatching { lf.readText() }.getOrDefault(log); delay(600) } }
             val result = withContext(pyDispatcher) { runCatching { work(lf) } }
@@ -431,6 +443,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
             result.onSuccess { saved = it.first; if (it.second) { studioOn = true; refreshDefault(); requestPreview(0) } }
                 .onFailure { log += "\nGALAT: ${it.message}" }
             running = false
+            Proc.done(app, "merge")
         }
     }
 
@@ -608,6 +621,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     fun saveJpeg() {
         if (saving) return
         saving = true
+        Proc.show(app, "jpeg", "Menyimpan JPEG (tuning, denoise, tajam)")
         val lf = logFile()
         viewModelScope.launch {
             val poller = launch { while (isActive) { log = runCatching { lf.readText() }.getOrDefault(log); delay(600) } }
@@ -625,6 +639,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
             log = runCatching { lf.readText() }.getOrDefault(log)
             result.onSuccess { saved = saved + it }.onFailure { log += "\nGALAT: ${it.message}" }
             saving = false
+            Proc.done(app, "jpeg")
         }
     }
 

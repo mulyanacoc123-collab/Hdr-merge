@@ -1,7 +1,9 @@
 """entry points called from Kotlin (Chaquopy). Progress lines are appended to a log file that the UI polls."""
 import traceback, os, glob, shutil, tempfile
-import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles, areas
+import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles, areas, detail
+import gc
 
+detail.install(hdr_render)          # harus sebelum areas (overlay area paling akhir)
 areas.install(hdr_render)
 
 _log_path = None
@@ -93,7 +95,7 @@ def cam_process(burst_dir, out_dng, out_jpg, params_json, scale, log_path, ai_cf
     try:
         return _safe(camera_raw.process, burst_dir, out_dng, out_jpg, params_json, float(scale), ai_cfg)
     finally:
-        _tmp_clean()
+        hdr_render.close(); _tmp_clean(); gc.collect()
 
 
 def cam_diag(diag_dir, small_zip, full_zip, log_path):

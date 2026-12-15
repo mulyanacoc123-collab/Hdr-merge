@@ -119,7 +119,7 @@ fun CameraScreen(vm: MainVm) {
                 else CircularProgressIndicator(color = Gold, strokeWidth = 6.dp, modifier = Modifier.size(96.dp))
                 if (cam.total > 0) Text("${cam.done}/${cam.total}", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             }
-            Text(cam.meter + if (cam.lutOn) "  ·  pratinjau preset (perkiraan)" else "", color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+            Text(cam.meter + (if (cam.scene.isNotEmpty()) "\n" + cam.scene else "") + if (cam.lutOn) "  ·  pratinjau preset" else "", color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0x66000000), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
             if (cam.status.isNotEmpty()) Text(cam.status, color = Color.White, fontSize = 12.sp,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
@@ -145,12 +145,11 @@ fun CameraScreen(vm: MainVm) {
 
         // ---- mode
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            listOf("MALAM", "FOTO", "PRO").forEachIndexed { i, name ->
-                val m = i - 1                                     // MALAM belum ada (tahap terakhir)
+            listOf("MALAM" to 2, "FOTO" to 0, "PRO" to 1).forEach { (name, m) ->
                 val on = m == cam.mode
-                Text(name, color = when { m < 0 -> Color(0x55FFFFFF); on -> Gold; else -> Color.White }, fontSize = 13.sp,
+                Text(name, color = if (on) Gold else Color.White, fontSize = 13.sp,
                     fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).clickable(enabled = m >= 0 && !cam.capturing) { cam.switchMode(m) })
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).clickable(enabled = !cam.capturing) { cam.switchMode(m) })
             }
         }
 
@@ -204,7 +203,7 @@ private fun FocusEvRow(cam: CamCtl) {
                 Slider(cam.focusVal.coerceIn(0f, l.minFocus), { cam.setFocus(it) }, valueRange = 0f..l.minFocus, onValueChangeFinished = { cam.logFocus() })
             }
         } else Text("Lensa fokus tetap", color = Dim, fontSize = 11.sp, modifier = Modifier.weight(1f))
-        if (l.aeMax > 0 && (cam.mode == 0 || cam.proCenter == 0)) Column(Modifier.weight(1f)) {
+        if (l.aeMax > 0 && (cam.mode != 1 || cam.proCenter == 0)) Column(Modifier.weight(1f)) {
             Text("EV %+.1f".format(cam.evComp), color = Dim, fontSize = 10.sp)
             val lo = l.aeMin * l.aeStep; val hi = l.aeMax * l.aeStep
             Slider(cam.evComp.coerceIn(lo, hi), { cam.setEv((it * 3).roundToInt() / 3f) }, valueRange = lo..hi)
@@ -264,6 +263,8 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(0f to "tidak", 1f to "+1 EV", 2f to "+2 EV", 4f to "+4 EV").forEach { (v, n) -> FilterChip(cam.brightEv == v, { cam.brightEv = v }, { Text(n, fontSize = 11.sp) }) }
         }
+        Opt("Smart AE (FOTO): tahan ISO rendah menurut scene", cam.smartAe) { cam.smartAe = it }
+        Opt("HP disandarkan / tripod (rana sampai 1/2 s)", cam.tripod) { cam.tripod = it }
         Opt("Bunyi tit tiap frame tertangkap (jangan gerak sampai nada panjang)", cam.sound) { cam.sound = it }
         Opt("Pratinjau preset di viewfinder (warna & kurva saja)", cam.lutOn) { cam.lutOn = it }
         Opt("Hasil cepat (setengah resolusi)", cam.half) { cam.half = it }
