@@ -13,6 +13,9 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import java.util.concurrent.Executor
 import android.hardware.camera2.params.MeteringRectangle
 import android.media.ImageReader
 import android.os.Build
@@ -73,6 +76,8 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
     private var chars: CameraCharacteristics? = null
     private var opt: RawOpt? = null
     var lens: LensInfo? = null; private set
+    @Volatile var fullSensor = true              // v33: coba mode sesi vendor 40971 (RAW10 4656x3496 penuh di OnePlus 8)
+    var sessionMode = 0; private set
 
     // kontrol viewfinder / burst (dipertahankan antar pembukaan kamera)
     @Volatile var focusMode = 0                 // 0 = AF kontinu, 1 = manual (focusDist dioptri), 2 = AF sentuh (kunci di titik ketukan)
@@ -139,7 +144,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
             .maxByOrNull { it.width * it.height } ?: Size(1440, 1080)
         tex.setDefaultBufferSize(pv.width, pv.height)
         val ps = Surface(tex); previewSurface = ps
-        val rr = ImageReader.newInstance(o.size.width, o.size.height, o.format, 8); rawReader = rr
+        val rr = ImageReader.newInstance(o.size.width, o.size.height, o.format, 10); rawReader = rr
         val ys = map.getOutputSizes(ImageFormat.YUV_420_888)
             .filter { abs(it.width.toFloat() / it.height - ar) < 0.02f && it.width >= 320 }.minByOrNull { it.width * it.height }
         val yr = ImageReader.newInstance(ys?.width ?: 640, ys?.height ?: 480, ImageFormat.YUV_420_888, 2); yuvReader = yr
@@ -154,17 +159,39 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                 }
             } finally { img.close() }
         }, io)
-        session = try { yuvInSession = true; makeSession(listOf(ps, yr.surface, rr.surface)) }
-        catch (e: Exception) { log("sesi preview+YUV+RAW gagal (${e.message}); coba tanpa YUV"); yuvInSession = false; makeSession(listOf(ps, rr.surface)) }
+        // v33: 40971 dulu (hanya preview+RAW = susunan yang terbukti di PRO_RAW10), lalu mode biasa
+        val vendor = fullSensor && Build.MANUFACTURER.equals("OnePlus", true) && o.format == ImageFormat.RAW10 && o.size.width >= 4600
+        var s: CameraCaptureSession? = null
+        if (vendor) {
+            s = runCatching { withTimeout(4000) { makeSession(listOf(ps, rr.surface), VENDOR_MODE) } }
+                .onFailure { log("mode sesi $VENDOR_MODE ditolak (${it.message}); pakai mode 0") }.getOrNull()
+        }
+        if (s != null) { sessionMode = VENDOR_MODE; yuvInSession = false; hist = IntArray(256) }
+        else {
+            sessionMode = 0
+            s = try { yuvInSession = true; makeSession(listOf(ps, yr.surface, rr.surface)) }
+            catch (e: Exception) { log("sesi preview+YUV+RAW gagal (${e.message}); coba tanpa YUV"); yuvInSession = false; makeSession(listOf(ps, rr.surface)) }
+        }
+        session = s
+        log("mode sesi: $sessionMode")
         log("lensa ${l.label} (id ${l.id}) terbuka: ${o.label}, preview ${pv.width}x${pv.height}, analisis ${if (yuvInSession) "${yr.width}x${yr.height}" else "mati"}, manual ${l.manual}")
     }
 
-    private suspend fun makeSession(s: List<Surface>): CameraCaptureSession = suspendCancellableCoroutine { cont ->
-        @Suppress("DEPRECATION")
-        device!!.createCaptureSession(s, object : CameraCaptureSession.StateCallback() {
+    private suspend fun makeSession(s: List<Surface>, opMode: Int = 0): CameraCaptureSession = suspendCancellableCoroutine { cont ->
+        val cb = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(cs: CameraCaptureSession) { if (cont.isActive) cont.resume(cs) }
             override fun onConfigureFailed(cs: CameraCaptureSession) { if (cont.isActive) cont.resumeWithException(RuntimeException("konfigurasi sesi gagal")) }
-        }, handler)
+        }
+        try {
+            if (opMode == 0) {
+                @Suppress("DEPRECATION")
+                device!!.createCaptureSession(s, cb, handler)
+            } else {
+                @Suppress("WrongConstant")
+                val cfg = SessionConfiguration(opMode, s.map { OutputConfiguration(it) }, Executor { r -> handler.post(r) }, cb)
+                device!!.createCaptureSession(cfg)
+            }
+        } catch (e: Exception) { if (cont.isActive) cont.resumeWithException(e) }
     }
 
     fun close() {
@@ -252,8 +279,11 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
             try {
                 val p = img.planes[0]; val b = p.buffer; b.rewind(); val bytes = b.remaining()
                 FileOutputStream(File(dir, "f_${img.timestamp}.raw")).channel.use { ch -> while (b.hasRemaining()) ch.write(b) }
-                files[img.timestamp] = intArrayOf(p.rowStride, p.pixelStride, img.width, img.height, bytes)
-                onFrame(files.size)
+                // v33: validasi buffer (cukup panjang dan tidak kosong); tata letak diperiksa lagi di Python
+                var any = false; var k = 0
+                while (!any && k < minOf(bytes, 200_000)) { any = b.get(k).toInt() != 0; k += 97 }
+                if (any && bytes >= p.rowStride) { files[img.timestamp] = intArrayOf(p.rowStride, p.pixelStride, img.width, img.height, bytes); onFrame(files.size) }
+                else { failed++; File(dir, "f_${img.timestamp}.raw").delete(); log("frame dibuang: buffer kosong/pendek ($bytes byte)") }
             } catch (e: Exception) { log("tulis frame gagal: $e") } finally { img.close() }
             check()
         }, io)
@@ -291,7 +321,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
                 failed++; log("frame gagal: alasan ${f.reason}"); check()
             }
         }, handler)
-        val budget = 6000L + shots.sumOf { it.expNs } / 1_000_000L * 3
+        val budget = 6000L + shots.sumOf { it.expNs } / 1_000_000L * 3 + 800L * n
         try { withTimeout(budget) { done.await() } }
         catch (e: Exception) { log("burst timeout ${budget} ms: frame ${files.size}/$n, hasil ${results.size}/$n") }
         finally { rr.setOnImageAvailableListener(null, null) }
@@ -400,6 +430,18 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
             }
         }
     }
+}
+
+const val VENDOR_MODE = 40971
+
+/** v33: 9-12 frame, tiga kelompok -1,5 / 0 / +1,5 EV (sisa di atas 9 ditambahkan ke 0 EV) */
+fun planNine(base: Shot, l: LensInfo, count: Int, maxNs: Long): Pair<List<Shot>, String> {
+    val n = count.coerceIn(9, 12)
+    val evs = List(3) { -1.5f } + List(n - 6) { 0f } + List(3) { 1.5f }
+    val shots = evs.map { shotFor(base, it, l, maxNs) }
+    val txt = "bracket $n frame | pusat ${expStr(base.expNs)} ISO ${base.iso}: " +
+        shots.distinct().joinToString { "%+.1f EV = ISO %d %s".format(it.ev, it.iso, expStr(it.expNs)) }
+    return shots to txt
 }
 
 /** rencana bracket otomatis dari histogram viewfinder: 3-7 frame, langkah 2 EV, frame terpanjang diulang bila bayangan banyak */

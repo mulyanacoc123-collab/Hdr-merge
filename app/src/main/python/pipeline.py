@@ -62,7 +62,7 @@ def merge(frames_dir, out_dng, log_path):
 def studio_open(dng, log_path, scale=1.0, ai_cfg=''):
     _setup(log_path)
     ai_tiles.configure(ai_cfg)
-    return _safe(hdr_render.open_dng, dng, float(scale))
+    return _safe(lambda: hdr_render.open_dng(dng, camera_raw.fit_scale(dng, float(scale))))
 
 
 def studio_preview(params_json, out_path):

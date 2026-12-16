@@ -53,6 +53,39 @@ def luma(x): return x[..., 0] * 0.3 + x[..., 1] * 0.55 + x[..., 2] * 0.15
 def sstep_(t): t = np.clip(t, 0, 1); return t * t * (3 - 2 * t)
 
 
+ROLLOFF = 0.85
+
+
+def clamp_highlight(m, neutral, clip, step=400):
+    """anti-ungu: di dekat clip frame TERGELAP warna tidak bisa dipercaya -> ditarik ke netral kamera. Di tempat."""
+    ratio = (neutral / neutral[1]).astype(np.float32)
+    for r0 in range(0, m.shape[0], step):
+        b = m[r0:r0 + step]
+        t = sstep_((b.max(-1) / clip - ROLLOFF) / 0.12)[..., None]
+        if t.max() <= 0: continue
+        g = np.maximum(b[..., 1], (b / ratio).max(-1))[..., None]
+        b += t * (g * ratio - b)
+
+
+def neutralize_floor(m, neutral):
+    """v33: lantai gelap yang R=G=B di ruang kamera (sisa black level / bias noise) menjadi ungu sesudah white balance.
+    Ukur lantai tiap kanal dari daerah tergelap (skala lebar), lalu buang hanya KELEBIHAN R dan B terhadap netral. Di tempat.
+    Satuan = DN frame paling terang; batas koreksi 4 DN agar warna bayangan yang nyata tidak hilang."""
+    sm = cv2.resize(m, None, fx=0.125, fy=0.125, interpolation=cv2.INTER_AREA)
+    sm = cv2.GaussianBlur(sm, (0, 0), 2.0)
+    y = sm[..., 1]
+    dark = y <= float(np.percentile(y, 5))
+    if float(np.median(y[dark])) > 12: return                     # tidak ada daerah yang benar-benar gelap
+    fl = np.median(sm[dark], 0)
+    ex = np.clip(fl - fl[1] * neutral / neutral[1], 0, 4.0).astype(np.float32)
+    ex[1] = 0
+    if ex.max() < 0.05: return
+    ylin = cv2.GaussianBlur(m[..., 1], (0, 0), 3.0)
+    w = 1 - sstep_((ylin - 30) / 90)                              # hanya bayangan
+    for c in (0, 2): m[..., c] -= ex[c] * w
+    P('netralisasi lantai gelap: R -%.2f DN, B -%.2f DN (lantai R/G/B %.2f/%.2f/%.2f)' % (ex[0], ex[2], *fl))
+
+
 def merge(folder, out_dng, out_tiff=None, out_prev=None):
     """merge every .dng in `folder` into one linear HDR DNG (see the pass 1-3 comments)"""
     files = sorted(glob.glob(os.path.join(folder, '**', '*.dng'), recursive=True))
@@ -171,11 +204,16 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         X = Sn * E                                                             # each frame's own raw units
         Xl = X[..., 0] * 0.3 + X[..., 1] * 0.55 + X[..., 2] * 0.15; El = E[..., 0]; Sl = Xl / El
         var = (a_i[..., 0] * np.clip(Xl, 0, None) + b_i) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
-        wsat = np.clip((0.97 * SAT - X.max(-1)) / (0.07 * SAT), 0, 1)                   # a pixel counts as clipped as soon as ANY channel nears clipping
+        wsat = 1 - sstep_((X.max(-1) / SAT - ROLLOFF) / (0.97 - ROLLOFF))              # v33: gulung sorotan halus, mulai 0,85
         for i in range(n): wsat[i] = cv2.erode(wsat[i], np.ones((5, 5), np.uint8))       # tetangga area clip (bloom/demosaic) tidak dipakai
         ref_ok = wsat[ref].copy()
         for i, w_ in veil.items(): wsat[i] *= w_[r0:r1]
         for i, w_ in motion.items(): wsat[i] *= w_[r0:r1]
+        # v33: frame yang lebih gelap dari acuan hanya mengisi midtone -> sorotan (di bayangan isinya noise / sisa black level)
+        yr = cv2.GaussianBlur((Sl[ref] * E[ref, 0, 0] / SAT).astype(np.float32), (0, 0), 3.0)
+        mid = np.maximum(sstep_((yr - 0.04) / 0.16), 1 - ref_ok)
+        for i in range(n):
+            if expo[i] < 0.7 * expo[ref]: wsat[i] *= mid
         rs = Sl[ref]; rv = var[ref]
         wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(dg_k * (var + rv), 1e-3)) ** 2); wg += (1 - ref_ok) * (1 - wg); wg[ref] = 1     # acuan clip: jangan dipakai menilai ghost
         w = wsat * wg / var; dead = w.sum(0) < 1e-9; w[int(np.argmin(expo))][dead] = 1
@@ -202,6 +240,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         merged = al * merged2 + (1 - al) * fill
         P('detail transfer: %.0f%% of pixels taken directly from the sharp frames' % (100 * float(al.mean())))
         del merged2, sd2, hf, core, fill, snr, al
+    clamp_highlight(merged, np.mean([m['neutral'] for m in metas], 0), SAT / float(expo.min()))
     np.minimum(var_map, 1e5, out=var_map)
     wave_a.chroma_nr(merged, var_map); del var_map, veil, motion
     P('denoise warna berbasis noise: selesai (luma tidak diubah)')
@@ -217,6 +256,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
 
     # ---------- write linear DNG ----------
     import hdr_merge_linear as HL
+    neutralize_floor(merged, np.mean([m['neutral'] for m in metas], 0))
     peak, shoulder = HL.shoulder_pack(merged, SAT, peak)                                      # rentang lebar: tekan sorotan agar bayangan tidak berundak (16-bit)
     m0 = metas[0]; k = 65535. / peak; c = peak / SAT
     gmed = float(np.median(merged[::4, ::4, 1])) / peak

@@ -82,6 +82,9 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var smartAe by mutableStateOf(true)                    // FOTO: rana/ISO diatur menurut scene
     var tripod by mutableStateOf(false)                    // HP disandarkan: rana boleh sampai 1/2 s
     var scene by mutableStateOf("")
+    var nine by mutableStateOf(true)                       // v33: FOTO/MALAM = bracket 3x3
+    var fullSensor by mutableStateOf(true)                 // v33: mode sesi 40971
+    fun toggleFullSensor(on: Boolean) { fullSensor = on; engine.fullSensor = on; reopen() }
     var handCapMs by mutableFloatStateOf(66f)              // rana terpanjang saat dipegang tangan (ms)
     val steady = Steady(app)
     var done by mutableIntStateOf(0)                       // kemajuan burst (bukan merge)
@@ -108,7 +111,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod, handCapMs) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod, handCapMs, nine, fullSensor) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { try { process(j) } finally { queue -= 1; if (queue <= 0) Proc.done(app, "cam") } } }
@@ -133,6 +136,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
         lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); brightEv = prefs.getFloat("brightEv", 2f)
         engine.nrOn = nrOn
+        nine = prefs.getBoolean("nine", true); fullSensor = prefs.getBoolean("fullSensor", true); engine.fullSensor = fullSensor
         smartAe = prefs.getBoolean("smartAe", true); tripod = prefs.getBoolean("tripod", false); handCapMs = prefs.getFloat("handCap", 66f)
         lscOn = prefs.getBoolean("lscOn", true); antiVeil = prefs.getBoolean("antiVeil", true)
         engine.lscOn = lscOn; engine.antiVeil = antiVeil
@@ -141,7 +145,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
 
     private fun saveSettings() {
-        prefs.edit().putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putFloat("handCap", handCapMs).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
+        prefs.edit().putBoolean("nine", nine).putBoolean("fullSensor", fullSensor).putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putFloat("handCap", handCapMs).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
             .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putBoolean("lscOn", lscOn).putBoolean("antiVeil", antiVeil).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
@@ -300,8 +304,13 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val stamp = stampNow()
         val dir = File(app.filesDir, "camera/burst_$stamp")
         val info = analyzeScene(engine.meterShot(), engine.hist, engine.lastResult?.get(android.hardware.camera2.CaptureResult.LENS_APERTURE) ?: 0f)
-        val night = if (mode != 2) 0 else (android.os.StatFs(app.filesDir.path).availableBytes / 200_000_000L).toInt().coerceIn(2, 10)     // ~200 MB ruang per frame agar aman
+        val freeB = android.os.StatFs(app.filesDir.path).availableBytes
+        val night = if (mode != 2) 0 else ((freeB - 600_000_000L) / 200_000_000L).toInt().coerceIn(if (nine) 9 else 2, 12)     // ~200 MB ruang per frame
+        if (nine && mode != 1 && freeB < 2_500_000_000L) log("PERINGATAN: ruang kosong ${freeB / 1_000_000} MB; merge 9 frame 16 MP butuh sekitar 2 GB")
+        val handNs = (handCapMs * 1e6f).toLong()
         val (shots, txt) = when {
+            mode == 2 && nine && l.manual -> planNine(engine.meterShot(), l, night, if (tripod || steady.steady) 1_000_000_000L else maxOf(handNs, 100_000_000L))
+            mode == 0 && nine && l.manual -> planNine(engine.meterShot(), l, 9, if (tripod || steady.steady) 500_000_000L else handNs)
             mode == 2 -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, night, (maxOf(handCapMs, 100f) * 1e6f).toLong())
             mode == 0 && smartAe && l.manual -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, 0, (handCapMs * 1e6f).toLong())
             mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, brightEv)
@@ -322,7 +331,14 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
             done = 0; total = shots.size
             val r = runCatching { camLock.withLock { engine.burst(shots, dir, orientTiff()) { n -> done = n; beep() } } }
                 .onFailure { log("burst GAGAL: $it") }
-            val n = r.getOrDefault(0)
+            var n = r.getOrDefault(0)
+            val need = minOf(9, shots.size)
+            if (nine && mode != 1 && r.isSuccess && n in 1 until need) {           // v33: satu kali susulan untuk memenuhi minimum
+                log("hanya $n/$need frame sah: menangkap susulan")
+                val mid = shots.minByOrNull { kotlin.math.abs(it.ev) }!!
+                n += runCatching { camLock.withLock { engine.burst(List(need - n) { mid }, dir, orientTiff()) { beep() } } }.getOrDefault(0)
+                if (n < need) log("PERINGATAN: tetap $n/$need frame; diproses seadanya")
+            }
             engine.startPreview(previewShot())                      // selalu hidupkan lagi viewfinder setelah burst
             if (r.isFailure) reopen()                               // sesi mungkin rusak: buka ulang agar bisa memotret lagi tanpa keluar aplikasi
             capturing = false

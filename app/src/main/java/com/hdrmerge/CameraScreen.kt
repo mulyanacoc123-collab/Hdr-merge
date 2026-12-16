@@ -263,6 +263,8 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(0f to "tidak", 1f to "+1 EV", 2f to "+2 EV", 4f to "+4 EV").forEach { (v, n) -> FilterChip(cam.brightEv == v, { cam.brightEv = v }, { Text(n, fontSize = 11.sp) }) }
         }
+        Opt("Bracket 9 frame (3 kelompok -1,5 / 0 / +1,5 EV; MALAM 9-12). Menggantikan Smart AE", cam.nine) { cam.nine = it }
+        Opt("Sensor penuh 16 MP (mode sesi 40971, OnePlus). Histogram viewfinder mati", cam.fullSensor) { cam.toggleFullSensor(it) }
         Opt("Smart AE (FOTO): tahan ISO rendah menurut scene", cam.smartAe) { cam.smartAe = it }
         Opt("HP disandarkan / tripod (rana sampai 1/2 s; MALAM sampai 1 s). Otomatis aktif bila giroskop mendeteksi HP diam", cam.tripod) { cam.tripod = it }
         Text("Rana terpanjang saat dipegang tangan (FOTO; MALAM minimal 1/10 s):", color = Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))

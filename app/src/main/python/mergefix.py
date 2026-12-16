@@ -4,7 +4,7 @@ Guided filter berpemandu luma + eps = (k * sigma noise terukur)^2: bidang rata d
 import numpy as np, cv2, os, json
 
 STEP = 400
-PAD = 12
+PAD = 32
 
 
 def _gf(I, p, r, eps):
@@ -46,25 +46,18 @@ def denoise(m, strength=1.0):
         x = m[s0:s1].copy()
         Y = x[..., 0] * 0.25 + x[..., 1] * 0.55 + x[..., 2] * 0.20
         guide = cv2.GaussianBlur(Y, (0, 0), 1.0)
-        Q = np.empty_like(x); sg_c = []; lv_c = []
-        for c, (r, k) in enumerate(((5, 2.2), (3, 1.6), (5, 2.2))):                 # R dan B lebih noise: jendela lebih besar
-            lv = cv2.GaussianBlur(x[..., c], (0, 0), 3.0)
-            sig = np.interp(lv, cen[c], sg[c]).astype(np.float32)
-            Q[..., c] = _gf(guide, x[..., c], r, (strength * k * sig) ** 2)
-            sg_c.append(sig); lv_c.append(lv)
-        # SNR luma lokal: tinggi -> hasil guided apa adanya; rendah -> luma dihaluskan lebih lebar dan WARNA diambil dari rasio skala lebar
-        sY = np.sqrt(0.25 ** 2 * sg_c[0] ** 2 + 0.55 ** 2 * sg_c[1] ** 2 + 0.20 ** 2 * sg_c[2] ** 2)
-        snr = np.clip(cv2.GaussianBlur(Y, (0, 0), 4.0) / np.maximum(sY, 1e-6) / 3.0, 0, 1)          # 0..1 (1 = SNR >= 3)
+        sig = [np.interp(cv2.GaussianBlur(x[..., c], (0, 0), 3.0), cen[c], sg[c]).astype(np.float32) for c in range(3)]
+        sY = np.sqrt((0.25 * sig[0]) ** 2 + (0.55 * sig[1]) ** 2 + (0.20 * sig[2]) ** 2)
+        # LUMA lembut: tekstur halus dipertahankan (sebagian butiran sengaja tersisa)
+        Yf = _gf(Y, Y, 2, (strength * 1.0 * sY) ** 2 + 1e-6)
+        # WARNA agak kuat: (kanal - luma) dihaluskan dengan panduan luma; SNR rendah = jendela jauh lebih lebar
+        snr = np.clip(cv2.GaussianBlur(Y, (0, 0), 4.0) / np.maximum(sY, 1e-6) / 3.0, 0, 1)
         lowS = (1 - snr) ** 1.5
-        Yq = Q[..., 0] * 0.25 + Q[..., 1] * 0.55 + Q[..., 2] * 0.20
-        Yf = Yq + lowS * (cv2.GaussianBlur(Yq, (0, 0), 3.0) - Yq)
-        sw = 8.0 + 16.0 * float(lowS.mean() > 0.3)
-        Yw = np.maximum(cv2.GaussianBlur(Y, (0, 0), sw), 1e-3)
         for c in range(3):
-            ratio = cv2.GaussianBlur(x[..., c], (0, 0), sw) / Yw
-            wide = Yf * np.clip(ratio, 0.05, 20.0)
-            q = Q[..., c] * (1 - lowS) + wide * lowS
-            m[r0:r1, :, c] = q[r0 - s0:r0 - s0 + (r1 - r0)]
+            d = x[..., c] - Y
+            q = _gf(guide, d, 6, (strength * 2.5 * sig[c]) ** 2 + 1e-6)
+            q += lowS * (cv2.GaussianBlur(d, (0, 0), 9.0) - q)
+            m[r0:r1, :, c] = (Yf + q)[r0 - s0:r0 - s0 + (r1 - r0)]
     cen2, sg2 = noise_curves(m)
     after = [float(s[len(s) // 2]) for s in sg2]
     return 'denoise merge (sebelum dipotong 16-bit): sigma noise tengah R/G/B %.1f/%.1f/%.1f -> %.1f/%.1f/%.1f' % (*before, *after)
