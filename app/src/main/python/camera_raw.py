@@ -310,3 +310,8 @@ def diag(diag_dir, small_zip, full_zip):
                 if zp == full_zip and dp.startswith(small): continue
                 for fn in fs: z.write(os.path.join(dp, fn), os.path.relpath(os.path.join(dp, fn), root))
     P('\n'.join(rep))
+
+
+def fit_scale(dng, scale=1.0, avail_gb=None):
+    """v38: dipertahankan hanya agar pipeline.py versi lama (v33) tetap bisa dipanggil. TIDAK lagi memperkecil gambar: Studio selalu resolusi penuh."""
+    return scale
