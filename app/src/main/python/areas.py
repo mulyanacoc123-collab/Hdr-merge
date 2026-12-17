@@ -32,6 +32,7 @@ TONAL = ('cahaya', 'bayangan')
 VOC_VEH = (1, 2, 4, 6, 7, 14, 19)
 VOC_OBJ = (3, 5, 8, 9, 10, 11, 12, 13, 17, 18)
 STRENGTH = 1.0
+TILE, MARGIN, FEATHER = 1280, 256, 64
 CTX = None                                 # wilayah render saat ini (koordinat gambar penuh)
 C = {}                                     # cache sesi
 STATUS = ''
@@ -136,7 +137,8 @@ def rules(f):
     bluish = sstep(f['cb'].astype(np.float32) - f['cr'].astype(np.float32), 4, 12)                  # langit condong biru; kain/abu-abu netral tidak
     sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .88, .95) * np.maximum(bluish, sstep(ev, 2.0, 3.0))) * sstep(v, .45, .6) * smooth * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
     dusk = hue(f, 190, 250) * sstep(s, .14, .28) * sstep(v, .16, .28) * (1 - sstep(std, .04, .08)) * (1 - sstep(y, .3, .5))     # v35: langit senja redup
-    o['langit'] = connected(np.maximum(sky, dusk).astype(np.float32), 'top', .002)
+    overcast = low * sstep(v, .7, .8) * smooth * (1 - sstep(y, .3, .5)) * sstep(ev, .8, 1.6)             # v37: langit mendung netral / hangat
+    o['langit'] = connected(np.maximum(np.maximum(sky, dusk), overcast).astype(np.float32), 'top', .002)
     green = hue(f, 65, 165) * sstep(s, .18, .3) * sstep(v, .08, .16)
     o['daun'] = green * sstep(std, .012, .03)
     near = cv2.dilate((o['daun'] > .4).astype(np.float32), np.ones((15, 15), np.uint8))
@@ -280,6 +282,8 @@ def ensure():
         halo = np.clip(gb(hi, 14) * 2.0, 0, 1) * (1 - hi)                   # pendar di sekitar sumber terang
         if mode == 2 and status.startswith('TFLite GAGAL'): return None
         C['val'] = dict(masks=masks, pct=pct, par=[m.astype(np.float32) for m in (sat, det, hl, cnr, lnr, halo)], size=(w, h))
+        L_ = cv2.cvtColor(base, cv2.COLOR_RGB2LAB)[..., 0]
+        C['val']['mean'] = {k: float((L_ * m).sum() / max(float(m.sum()), 1.0)) for k, m in masks.items()}
     except Exception as e:
         STATUS = 'gagal: %s' % str(e)[:160]
         log('semantic GAGAL (%s): gambar tanpa perlakuan area' % str(e)[:200])
@@ -491,9 +495,36 @@ def install(mod):
         return with_ctx(box, o_crop, js, fx, fy, out, size, margin)
 
     def save(js, out):
+        """v36: SELALU resolusi penuh. Dirender per potongan bertumpang tindih (memori terbatas), sambungan dibaurkan."""
+        global CTX
         ensure(); C['saving'] = True
-        try: return with_ctx(('full',), o_save, js, out)
-        finally: C['saving'] = False
+        try:
+            p = mod.params(js); G = _globals(p)
+            cam = mod._S['cam']; H, W = cam.shape[:2]; big = max(H, W)
+            res = np.zeros((H, W, 3), np.float32); tot = np.zeros((H, W), np.float32)
+            boxes = [(y, x) for y in range(0, H, TILE) for x in range(0, W, TILE)]
+            def ramp(a0, a1, n):                       # bobot 1 di inti, turun linear di pita baur ke arah tetangga
+                c = np.arange(a0, a1, dtype=np.float32) + .5
+                up = np.clip((c - a0) / (2.0 * FEATHER), 0, 1) if a0 > 0 else 1.0
+                dn = np.clip((a1 - c) / (2.0 * FEATHER), 0, 1) if a1 < n else 1.0
+                return (np.ones_like(c) * up * dn).astype(np.float32)
+            for k, (y, x) in enumerate(boxes):
+                y0, y1 = max(0, y - FEATHER), min(H, y + TILE + FEATHER); x0, x1 = max(0, x - FEATHER), min(W, x + TILE + FEATHER)
+                Y0, Y1 = max(0, y0 - MARGIN), min(H, y1 + MARGIN); X0, X1 = max(0, x0 - MARGIN), min(W, x1 + MARGIN)
+                CTX = ('crop', X0, Y0, X1, Y1, W, H)
+                t = mod.denoise(mod.cam_to_lin(cam[Y0:Y1, X0:X1], p, off=(X0, Y0), full=(W, H)), p)
+                e = mod.render_img(t, p, G, full=True, r=max(8, int(0.02 * big)), H=big)
+                e = e[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0]
+                wt = ramp(y0, y1, H)[:, None] * ramp(x0, x1, W)[None, :]
+                res[y0:y1, x0:x1] += e * wt[..., None]; tot[y0:y1, x0:x1] += wt
+                CTX = None; del t, e
+                log('simpan: potongan %d/%d' % (k + 1, len(boxes)))
+            res /= tot[..., None]; del tot
+            mod.write_jpg(res, out, 95, dither=True)
+            Yf = mod.lum(res[::4, ::4]); log('resolusi penuh %dx%d' % (W, H))
+            log('done: p1 %.3f median %.3f p99 %.3f' % tuple(np.percentile(Yf, [1, 50, 99])))
+        finally:
+            CTX = None; C['saving'] = False
 
     global ORIG
     ORIG = o_render

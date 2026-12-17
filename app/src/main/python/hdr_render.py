@@ -20,8 +20,8 @@ BAND_SIG = np.array([14, 13, 17, 24, 30, 24, 16, 24], np.float32)
 BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # arah gradasi: bagian terang bergeser ke arah kuning (hangat), bagian gelap sebaliknya
 
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
-                temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
-                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=0.0, cdenoise=1.0, defringe=1.0,
+                temp=0.0, tint=0.0, sat=0.94, vibrance=0.1, awb=0.75, hlp=1.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
+                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.55, texture=0.25, dehaze=0.0, sharp=1.6, denoise=0.0, cdenoise=1.0, defringe=1.0,
                 prot=0.85, prot_th=0.3, shlim=2.0, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
                 rng_area=1.0, gmax=2.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
@@ -142,12 +142,28 @@ def apply_vig(cam, p, off=(0, 0), full=None):
     return out
 
 
+def estimate_neutral(cam, neutral):
+    """v37: netral dari isi gambar. Kandidat = piksel terang (tidak clip) yang warnanya dekat netral kamera (jendela +-30%),
+    dibobot terang^2 agar benda putih / langit mendung dominan. Hasil dibatasi +-22% dari netral kamera. None bila kandidat sedikit."""
+    x = cv2.resize(cam, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA).reshape(-1, 3)
+    g = x[:, 1]; top = np.percentile(g, 99.0)
+    ok = (g > np.percentile(g, 50)) & (g <= top) & (g > 0.004)
+    rg = x[:, 0] / np.maximum(g, 1e-6) / (neutral[0] / neutral[1]); bg = x[:, 2] / np.maximum(g, 1e-6) / (neutral[2] / neutral[1])
+    ok &= (rg > 0.72) & (rg < 1.3) & (bg > 0.75) & (bg < 1.3)
+    if ok.sum() < 0.01 * len(g): return None
+    w = (g[ok] / max(float(top), 1e-6)) ** 2
+    r = float(np.clip(np.sum(w * rg[ok]) / w.sum(), 0.78, 1.22)); b = float(np.clip(np.sum(w * bg[ok]) / w.sum(), 0.78, 1.22))
+    return np.array([neutral[0] * r, neutral[1], neutral[2] * b])
+
+
 def cam_to_lin(cam, p, off=(0, 0), full=None):
     """camera RGB -> linear sRGB; suhu / tint bekerja pada white balance kamera (sebelum matriks warna).
     Warna jenuh di luar gamut sRGB (komponen negatif, mis. bunga magenta) TIDAK dipotong per kanal: chroma diturunkan menuju abu-abu dengan
     luminans yang sama, secukupnya agar kanal terkecil tepat 0. Hasilnya kontinu, gradasi luminansnya utuh dan hue tidak melenceng."""
     cam = apply_vig(cam, p, off, full)
     neutral, cm = _S['neutral'], _S['cm']
+    est = _S.get('awb')
+    if est is not None and p['awb'] > 0: neutral = neutral ** (1 - p['awb']) * est ** p['awb']
     gains = np.array([2 ** (0.45 * p['temp']), 2 ** (-0.3 * p['tint']), 2 ** (-0.45 * p['temp'])])
     if _S.get('fm') is not None:                                             # forward matrix -> XYZ D50 -> Bradford D65 -> sRGB
         lin = ((cam * gains / neutral) @ (X2S @ BRAD @ _S['fm']).T).astype(np.float32)
@@ -242,6 +258,12 @@ def tonemap(x, p, G, r=None):
     base2 = base2 + p['shadows'] * sstep((piv - base + 1.0) / 3.0) - p['highlights'] * sstep((base - piv + 1.0) / 3.0)
     norm = min(G['norm'], 2.0 ** p['gmax'] / G['s'])                          # v35: adegan gelap tidak dipaksa terang (batas EV)
     gk = norm * p['key'] / DEFAULTS['key'] * 2.0 ** p['ev']            # ev = kompensasi EV pusat dari kamera (kecerahan mengikuti eksposur yang dipilih)
+    if p['hlp'] > 0:                                                          # v37: sorotan luas (langit) ditekan lembut agar awan tidak putih habis
+        if 'h99' not in G: G['h99'] = float(np.percentile((base2 + dg * det)[::4, ::4], 99.3))
+        knee = float(np.log2(0.7 / gk)); top = float(np.log2(2.5 / gk)); h99 = G['h99']
+        if h99 > top:
+            sl = 1 - p['hlp'] * (1 - (top - knee) / (h99 - knee))
+            base2 = np.where(base2 > knee, knee + (base2 - knee) * sl, base2)
     Yo = np.power(2.0, base2 + dg * det) * gk
     gm = 2.0 ** p['shlim'] if p['shlim'] < 7.5 else None
     use_nz = p['nvis'] > 0 and 'nz' in _S
@@ -459,7 +481,9 @@ def open_dng(path, scale=1.0):
     if scale < 0.999: cam = cv2.resize(cam, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)       # kamera: "hasil cepat" setengah resolusi
     sc = PROXY / max(cam.shape[:2])
     fm, lsc = read_extra(path)
-    _GC.clear(); _S.clear(); _S.update(fm=fm, lsc=lsc, cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
+    est = estimate_neutral(cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), neutral)
+    if est is not None: P('WB otomatis: netral kamera R %.3f B %.3f -> dari gambar R %.3f B %.3f' % (neutral[0], neutral[2], est[0], est[2]))
+    _GC.clear(); _S.clear(); _S.update(awb=est, fm=fm, lsc=lsc, cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
     try:                                                                                # v23: tabel noise pada resolusi asli (σ vs terang), dipakai batas angkat bayangan yang sadar noise
         h_, w_ = cam.shape[:2]; cy, cx = h_ // 2, w_ // 2; crop = cam[max(cy - 640, 0):cy + 640, max(cx - 640, 0):cx + 640]
         yl = np.clip(lum(cam_to_lin(crop, DEFAULTS)), 0, None).astype(np.float32); cen, sg = noise_floor(yl / max(float(np.percentile(yl, 99.5)), 1e-6))

@@ -4,6 +4,8 @@ plugins {
     id("com.chaquo.python")
 }
 
+val build = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+
 android {
     namespace = "com.hdrmerge"
     compileSdk = 34
@@ -12,9 +14,15 @@ android {
         applicationId = "com.hdrmerge"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3700 + build                  // selalu naik tiap build CI
+        versionName = "3.7.$build"
         ndk { abiFilters += listOf("arm64-v8a") }          // OnePlus 8 = arm64; keeps the APK small
+    }
+    signingConfigs {
+        getByName("debug") {                        // kunci TETAP di repo privat: APK baru menimpa yang lama tanpa uninstall
+            storeFile = file("debug-fixed.p12"); storeType = "pkcs12"
+            storePassword = "android"; keyAlias = "androiddebugkey"; keyPassword = "android"
+        }
     }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.8" }   // matches Kotlin 1.9.22

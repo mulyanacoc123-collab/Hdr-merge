@@ -212,28 +212,12 @@ def clean_tmp():
     if n: P('dibersihkan: %d folder sementara lama' % n)
 
 
-def fit_scale(dng, scale=1.0, avail_gb=None):
-    """v33: render butuh ~0,29 GB per MP (diukur di PC). Perkecil bila memori tersedia tidak cukup, agar aplikasi tidak dimatikan sistem."""
-    try:
-        with tifffile.TiffFile(dng) as t: h, w = t.pages[0].shape[:2]
-        if avail_gb is None:
-            with open('/proc/meminfo') as f:
-                avail_gb = next(int(x.split()[1]) for x in f if x.startswith('MemAvailable')) / 1e6
-        mp = h * w / 1e6
-        fit = (max(avail_gb - 0.8, 0.1) / (0.29 * mp)) ** 0.5
-        s = min(scale, max(fit, 0.5))
-        P('memori tersedia %.1f GB -> render %.1f MP%s' % (avail_gb, mp * s * s, '' if s >= 0.999 else ' (diperkecil; DNG tetap %.1f MP)' % mp))
-        return s
-    except Exception as e:
-        P('perkiraan memori gagal: %r' % (e,)); return scale
-
-
 def process(burst_dir, out_dng, out_jpg, js, scale=1.0, ai_cfg=''):
     import ai_tiles; ai_tiles.configure(ai_cfg)
     t0 = time.time(); clean_tmp(); half = scale < 0.99
     fd = ingest(burst_dir, half); P('ingest selesai %.1fs%s' % (time.time() - t0, ' (setengah resolusi)' if half else ''))
     t1 = time.time(); hdr_merge.merge(fd, out_dng); P('merge selesai %.1fs' % (time.time() - t1))
-    t2 = time.time(); hdr_render.open_dng(out_dng, fit_scale(out_dng)); hdr_render.save(js, out_jpg); hdr_render.close()
+    t2 = time.time(); hdr_render.open_dng(out_dng, 1.0); hdr_render.save(js, out_jpg); hdr_render.close()
     P('render JPEG (skala %.2f) selesai %.1fs | total %.1fs' % (scale, time.time() - t2, time.time() - t0))
     shutil.rmtree(fd, ignore_errors=True)
 

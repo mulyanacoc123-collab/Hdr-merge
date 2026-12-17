@@ -63,7 +63,7 @@ def clamp_highlight(m, neutral, clip, step=400):
         b = m[r0:r0 + step]
         t = sstep_((b.max(-1) / clip - ROLLOFF) / 0.12)[..., None]
         if t.max() <= 0: continue
-        g = np.maximum(b[..., 1], (b / ratio).max(-1))[..., None]
+        g = b[..., 1:2].copy()                                             # v37: hijau dipertahankan (dulu dinaikkan s/d 2x -> rentang palsu)
         b += t * (g * ratio - b)
 
 
@@ -282,7 +282,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     peak, shoulder = HL.shoulder_pack(merged, SAT, peak)                                      # rentang lebar: tekan sorotan agar bayangan tidak berundak (16-bit)
     m0 = metas[0]; k = 65535. / peak; c = peak / SAT
     gmed = float(np.median(merged[::4, ::4, 1])) / peak
-    be_ev = float(np.clip(np.log2(0.22 / max(gmed, 1e-6)), 0.0, 3.5 if shoulder else np.log2(max(c, 1.0)) + 1.0)); P('default brightness: BaselineExposure %+.2f EV (median lands near mid-grey)' % be_ev)
+    be_ev = float(np.clip(np.log2(0.22 / max(gmed, 1e-6)), 0.0, min(2.0, 3.5 if shoulder else np.log2(max(c, 1.0)) + 1.0))); P('default brightness: BaselineExposure %+.2f EV (median lands near mid-grey)' % be_ev)
     data = np.clip(merged * k + 0.5, 0, 65535).astype(np.uint16)
     neutral = np.mean([m['neutral'] for m in metas], 0)
     rat = lambda vals, den=100000: [x for v in vals for x in (int(round(v * den)), den)]

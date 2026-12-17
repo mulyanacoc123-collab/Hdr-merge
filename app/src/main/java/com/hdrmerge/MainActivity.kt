@@ -122,7 +122,10 @@ fun HdrApp(vm: MainVm = viewModel()) {
                     Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    val vctx = LocalContext.current
+                    val ver = remember { runCatching { vctx.packageManager.getPackageInfo(vctx.packageName, 0).versionName }.getOrNull() ?: "?" }
                     Text("HDR Merge", style = MaterialTheme.typography.headlineMedium)
+                    Text("versi $ver", fontSize = 11.sp)
                     Button(vm::openCamera, enabled = !vm.running && !vm.saving, modifier = Modifier.fillMaxWidth()) {
                         Text(if (vm.cam.queue > 0) "📷  Kamera (${vm.cam.queue} foto diproses)" else "📷  Kamera")
                     }
