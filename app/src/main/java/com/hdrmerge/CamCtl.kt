@@ -82,6 +82,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     var smartAe by mutableStateOf(true)                    // FOTO: rana/ISO diatur menurut scene
     var tripod by mutableStateOf(false)                    // HP disandarkan: rana boleh sampai 1/2 s
     var scene by mutableStateOf("")
+    var shadowBurst by mutableStateOf(true)                // v35: frame terbanyak untuk bayangan
     var nine by mutableStateOf(true)                       // v33: FOTO/MALAM = bracket 3x3
     var fullSensor by mutableStateOf(true)                 // v33: mode sesi 40971
     fun toggleFullSensor(on: Boolean) { fullSensor = on; engine.fullSensor = on; reopen() }
@@ -111,7 +112,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         loadSettings()
         recover()
         vm.viewModelScope.launch {                         // semua pengaturan tersimpan otomatis tiap berubah
-            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod, handCapMs, nine, fullSensor) }
+            snapshotFlow { listOf<Any>(half, keepDng, toStudio, mode, iso, expNs, proFrames, proStep, proCenter, lutOn, lensIdx, optIdx, presetIdx, sound, nrOn, brightEv, lscOn, antiVeil, smartAe, tripod, handCapMs, nine, fullSensor, shadowBurst) }
                 .collect { saveSettings() }
         }
         vm.viewModelScope.launch { for (j in jobs) { try { process(j) } finally { queue -= 1; if (queue <= 0) Proc.done(app, "cam") } } }
@@ -136,7 +137,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         proFrames = prefs.getInt("proFrames", 3); proStep = prefs.getFloat("proStep", 2f); proCenter = prefs.getInt("proCenter", 0)
         lutOn = prefs.getBoolean("lutOn", true); sound = prefs.getBoolean("sound", true); nrOn = prefs.getBoolean("nrOn", false); brightEv = prefs.getFloat("brightEv", 2f)
         engine.nrOn = nrOn
-        nine = prefs.getBoolean("nine", true); fullSensor = prefs.getBoolean("fullSensor", true); engine.fullSensor = fullSensor
+        nine = prefs.getBoolean("nine", true); shadowBurst = prefs.getBoolean("shadowBurst", true); fullSensor = prefs.getBoolean("fullSensor", true); engine.fullSensor = fullSensor
         smartAe = prefs.getBoolean("smartAe", true); tripod = prefs.getBoolean("tripod", false); handCapMs = prefs.getFloat("handCap", 66f)
         lscOn = prefs.getBoolean("lscOn", true); antiVeil = prefs.getBoolean("antiVeil", true)
         engine.lscOn = lscOn; engine.antiVeil = antiVeil
@@ -145,7 +146,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
 
     private fun saveSettings() {
-        prefs.edit().putBoolean("nine", nine).putBoolean("fullSensor", fullSensor).putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putFloat("handCap", handCapMs).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
+        prefs.edit().putBoolean("shadowBurst", shadowBurst).putBoolean("nine", nine).putBoolean("fullSensor", fullSensor).putBoolean("smartAe", smartAe).putBoolean("tripod", tripod).putFloat("handCap", handCapMs).putBoolean("half", half).putBoolean("keepDng", keepDng).putBoolean("toStudio", toStudio).putInt("mode", mode)
             .putFloat("iso", iso).putFloat("expNs", expNs).putInt("proFrames", proFrames).putFloat("proStep", proStep).putInt("proCenter", proCenter)
             .putBoolean("lutOn", lutOn).putBoolean("sound", sound).putBoolean("nrOn", nrOn).putFloat("brightEv", brightEv).putBoolean("lscOn", lscOn).putBoolean("antiVeil", antiVeil).putString("lens", lens?.id ?: savedLensId).putString("opt", opt?.label ?: savedOpt)
             .putString("preset", vm.allPresets.getOrNull(presetIdx)?.name ?: "").apply()
@@ -309,8 +310,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         if (nine && mode != 1 && freeB < 2_500_000_000L) log("PERINGATAN: ruang kosong ${freeB / 1_000_000} MB; merge 9 frame 16 MP butuh sekitar 2 GB")
         val handNs = (handCapMs * 1e6f).toLong()
         val (shots, txt) = when {
-            mode == 2 && nine && l.manual -> planNine(engine.meterShot(), l, night, if (tripod || steady.steady) 1_000_000_000L else maxOf(handNs, 100_000_000L))
-            mode == 0 && nine && l.manual -> planNine(engine.meterShot(), l, 9, if (tripod || steady.steady) 500_000_000L else handNs)
+            mode == 2 && nine && l.manual -> planNine(engine.meterShot(), l, night, if (tripod || steady.steady) 1_000_000_000L else maxOf(handNs, 100_000_000L), shadowBurst)
+            mode == 0 && nine && l.manual -> planNine(engine.meterShot(), l, 9, if (tripod || steady.steady) 500_000_000L else handNs, shadowBurst)
             mode == 2 -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, night, (maxOf(handCapMs, 100f) * 1e6f).toLong())
             mode == 0 && smartAe && l.manual -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, 0, (handCapMs * 1e6f).toLong())
             mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, brightEv)
@@ -321,7 +322,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         val centerEv = if (mode == 1 && proCenter == 1) 0f else evComp                        // kecerahan hasil mengikuti eksposur pusat yang dipilih
         val params = JSONObject().apply { vm.presetVals(pIdx).forEach { (k, v) -> put(k, v.toDouble()) }; put("ev", centerEv.toDouble())
             if (mode != 1 && (mode == 2 || info.noisy)) {                 // scene rawan noise: redam bayangan walau preset tidak memintanya
-                put("nr_mg", maxOf(optDouble("nr_mg", 0.0), 1.0)); put("nr_mid", maxOf(optDouble("nr_mid", 0.0), 0.5))
+                put("nr_mg", maxOf(optDouble("nr_mg", 0.0), 1.0))
             }
         }.toString()
         log("POTRET ${if (mode == 1) "PRO-" + (if (proCenter == 0) "AE" else "RANA") else if (mode == 2) "MALAM" else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")

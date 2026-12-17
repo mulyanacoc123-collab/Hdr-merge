@@ -41,7 +41,8 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
     "Cahaya" to listOf(
         Spec("key", "Kecerahan", 0.06f, 0.8f, 0.2f),
         Spec("rng", "Kompresi rentang (stop), kecil = bayangan terangkat", 2f, 14f, 6f),
-        Spec("rng_area", "Area kompresi rentang (kiri = hanya bayangan, tengah = semua, kanan = hanya sorotan / bayangan terlindungi)", -1f, 1f, 0f),
+        Spec("rng_area", "Area kompresi rentang (kiri = hanya bayangan, tengah = semua, kanan = hanya sorotan / bayangan terlindungi)", -1f, 1f, 1f),
+        Spec("gmax", "Batas pencerahan otomatis (EV); kecil = malam tetap gelap, noise tidak diangkat", 0f, 8f, 2f),
         Spec("shadows", "Bayangan (angkat / turunkan)", -2f, 5f, 0f),
         Spec("highlights", "Highlight (tekan / angkat)", -2f, 5f, 0f),
         Spec("ev", "EV pusat (dari kamera: kecerahan mengikuti eksposur yang dipilih saat memotret)", -3f, 3f, 0f),
@@ -100,7 +101,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("prot_th", "Batas area gelap yang dilindungi (kanan = lebih banyak)", 0.05f, 0.7f, 0.3f),
         Spec("texture", "Tekstur (detail halus)", -1.5f, 2.5f, 0f),
         Spec("sharp", "Ketajaman dasar", 0f, 5f, 1f),
-        Spec("denoise", "Denoise terang", 0f, 3f, 1f),
+        Spec("denoise", "Denoise terang (bisa memicu posterisasi)", 0f, 3f, 0f),
         Spec("cdenoise", "Denoise warna (bintik pada warna jenuh)", 0f, 3f, 1f),
         Spec("defringe", "Defringe (garis warna di tepi)", 0f, 1f, 1f),
     ),
@@ -119,9 +120,20 @@ val WHEEL_SPECS: List<Spec> = WHEELS.flatMap { (r, n) -> listOf(
     Spec("cg${r}_l", "$n: luminance", -1f, 1f, 0f), Spec("cg${r}_x", "$n: saturasi", -1f, 1f, 0f)) } +
     listOf(Spec("cg_blend", "Blending", 0f, 1f, 0.5f), Spec("cg_bal", "Balance", -1f, 1f, 0f))
 
+/** kontrol per area semantic; urutan = SEM_LEGEND, kunci = KEYS di areas.py */
+val AREA_KEYS = listOf("langit", "daun", "batu", "tanah", "air", "tembok", "kulit", "kayu", "kendaraan", "cahaya", "bayangan",
+    "jalan", "lantai", "pakaian", "bangunan", "bunga", "kaca", "subjek")
+val AREA_CH = listOf("sat" to "Saturasi", "satd" to "Saturasi di area gelap", "satb" to "Saturasi di area terang", "con" to "Kontras",
+    "rng" to "Rentang (kanan = dipadatkan)", "det" to "Detail", "lum" to "Luminance", "hue" to "Hue", "grad" to "Gradasi (terang hangat, gelap sejuk)")
+val SKY_SPECS: List<Spec> = listOf(Spec("a_langit_gstr", "Gradasi langit buatan: kekuatan", 0f, 1f, 0f),
+    Spec("a_langit_gang", "Arah gradasi (derajat: 0 kanan, 90 bawah, 270 atas)", 0f, 360f, 270f),
+    Spec("a_langit_ghue", "Warna gradasi (hue: 40 merah, 70 jingga, 265 biru, 320 ungu)", 0f, 360f, 265f),
+    Spec("a_langit_gpos", "Posisi gradasi", 0f, 1f, 0.5f))
+val AREA_SPECS: List<Spec> = AREA_KEYS.flatMap { k -> AREA_CH.map { (c, n) -> Spec("a_${k}_$c", n, -1f, 1f, 0f) } } + SKY_SPECS
+
 val AI_SPECS: List<Spec> = listOf(Spec("ai", "Kekuatan AI restorasi offline (0 = mati)", 0f, 1f, 0f))
 
-val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS + WHEEL_SPECS + AI_SPECS).associateBy { it.key }
+val SPEC_BY_KEY: Map<String, Spec> = (GROUPS.flatMap { it.second } + MIXER_SPECS + WHEEL_SPECS + AI_SPECS + AREA_SPECS).associateBy { it.key }
 val DEFAULT_VALS: Map<String, Float> = SPEC_BY_KEY.mapValues { it.value.def }
 
 /** Studio mulai dari "Netral" (semua slider di nilai netral); "Default" = preset awal yang dulu otomatis terpasang. Nilai preset = tebakan terarah, belum dikalibrasi */
@@ -137,7 +149,7 @@ val PRESETS = listOf(
         "depth" to 0.15f, "hue_l" to 0.15f, "pop" to 0.9f, "vibrance" to 0.2f, "mx_green_h" to -0.3f, "clarity" to 0.9f, "texture" to 0.6f,
         "dehaze" to 0.2f, "sharp" to 1.5f)),
     Preset("Malam (arah)", mapOf("vig" to 0.6f, "shlim" to 8f, "rng" to 5f, "shadows" to 1.2f, "highlights" to 1.4f, "dehaze" to 0.5f, "blackpt" to 0.3f, "depth" to 0.4f,
-        "hue_l" to 0.3f, "contrast" to 0.2f, "sat" to 0.9f, "clarity" to 0.7f, "texture" to 0.3f, "denoise" to 1.6f, "cdenoise" to 2f, "sharp" to 1.1f)),
+        "hue_l" to 0.3f, "contrast" to 0.2f, "sat" to 0.9f, "clarity" to 0.7f, "texture" to 0.3f, "cdenoise" to 2f, "sharp" to 1.1f)),
     Preset("Hidup (ala iPhone)", mapOf("vig" to 0.6f, "contrast" to 0.25f, "depth" to 0.5f, "hue_l" to 0.6f, "sat" to 1.1f, "vibrance" to 0.5f, "pop" to 1.2f,
         "clarity" to 0.7f, "texture" to 0.35f, "dehaze" to 0.25f, "sharp" to 1.3f)),
 )

@@ -325,6 +325,18 @@ private fun SemPanel(vm: MainVm) {
             }
         }
     }
+    var area by remember { mutableIntStateOf(0) }
+    Text("Atur per area (aktif bila mode bukan Off dan area terdeteksi):", fontSize = 12.sp)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        AREA_KEYS.forEachIndexed { i, k ->
+            val used = AREA_CH.any { (c, _) -> (vm.vals["a_${k}_$c"] ?: 0f) != 0f }
+            FilterChip(area == i, { area = i }, { Text(SEM_LEGEND[i].first + if (used) " •" else "") })
+        }
+    }
+    val ak = AREA_KEYS[area]
+    AREA_CH.forEach { (c, n) -> val key = "a_${ak}_$c"; Knob(n, vm.vals[key] ?: 0f, -1f..1f) { vm.setVal(key, it) } }
+    if (ak == "langit") SKY_SPECS.forEach { s -> Knob(s.label, vm.vals[s.key] ?: s.def, s.min..s.max) { vm.setVal(s.key, it) } }
+    TextButton({ vm.putVals(AREA_CH.associate { "a_${ak}_${it.first}" to 0f } + if (ak == "langit") mapOf("a_langit_gstr" to 0f) else emptyMap()) }) { Text("Reset area ini") }
     Text("Denoise saat merge:", fontSize = 12.sp)
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf(0f to "Mati", 0.6f to "Lembut", 1f to "Normal", 1.5f to "Kuat").forEach { (v, n) -> FilterChip(vm.mergeDn == v, { vm.chooseMergeDn(v) }, { Text(n) }) }

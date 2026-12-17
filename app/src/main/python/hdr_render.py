@@ -21,9 +21,9 @@ BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # a
 
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
                 temp=0.0, tint=0.0, sat=1.0, vibrance=0.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
-                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=1.0, cdenoise=1.0, defringe=1.0,
+                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.5, texture=0.0, dehaze=0.0, sharp=1.0, denoise=0.0, cdenoise=1.0, defringe=1.0,
                 prot=0.85, prot_th=0.3, shlim=2.0, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
-                rng_area=0.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
+                rng_area=1.0, gmax=2.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
     for _c, _v in (('h', 0.0), ('s', 0.0), ('l', 0.0), ('x', 0.0)): DEFAULTS['cg%s_%s' % (_r, _c)] = _v
 for _b in BANDS:
@@ -218,6 +218,10 @@ def denoise(x, p):
 # ------------------------------------------------------------------ tone / finishing / colour
 def tonemap(x, p, G, r=None):
     """Durand-style base/detail tone mapping. Missing entries of G are measured on this image (the proxy) and stored."""
+    # v35: di area nyaris hitam warna = noise -> ditarik ke abu-abu (ambang pada satuan clip frame paling terang)
+    yl_ = np.maximum(cv2.GaussianBlur(lum(x).astype(np.float32), (0, 0), 3.0), 0)
+    wc_ = (0.2 + 0.8 * sstep((yl_ - 0.002) / 0.012))[..., None].astype(np.float32)
+    g_ = lum(x)[..., None]; x = (g_ + (x - g_) * wc_).astype(np.float32)
     Y = np.clip(lum(x), 1e-5, None).astype(np.float32)
     if 's' not in G: G['s'] = DEFAULTS['key'] / float(np.median(Y))          # tone decisions never depend on the brightness slider
     x = x * G['s']; Y = Y * G['s']
@@ -236,7 +240,8 @@ def tonemap(x, p, G, r=None):
     if 'norm' not in G:                                                       # exposure normalisation measured WITHOUT the shadows/highlights sliders
         G['norm'] = 0.75 / float(np.percentile(np.power(2.0, base2 + dg * det)[::4, ::4], 90))
     base2 = base2 + p['shadows'] * sstep((piv - base + 1.0) / 3.0) - p['highlights'] * sstep((base - piv + 1.0) / 3.0)
-    gk = G['norm'] * p['key'] / DEFAULTS['key'] * 2.0 ** p['ev']            # ev = kompensasi EV pusat dari kamera (kecerahan mengikuti eksposur yang dipilih)
+    norm = min(G['norm'], 2.0 ** p['gmax'] / G['s'])                          # v35: adegan gelap tidak dipaksa terang (batas EV)
+    gk = norm * p['key'] / DEFAULTS['key'] * 2.0 ** p['ev']            # ev = kompensasi EV pusat dari kamera (kecerahan mengikuti eksposur yang dipilih)
     Yo = np.power(2.0, base2 + dg * det) * gk
     gm = 2.0 ** p['shlim'] if p['shlim'] < 7.5 else None
     use_nz = p['nvis'] > 0 and 'nz' in _S

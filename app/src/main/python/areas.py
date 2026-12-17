@@ -7,20 +7,20 @@ R = None                                   # modul hdr_render, diisi install()
 MODES = ['Off', 'Aturan bawaan', 'TFLite', 'Otomatis']
 # kunci, nama, warna overlay RGB, (saturasi, detail, tekan highlight, denoise warna, denoise luma)
 CATS = [
-    ('langit',    'Langit',            (0, 140, 255),   (1.04, 0.00, .50, .5, .25)),
+    ('langit',    'Langit',            (0, 140, 255),   (1.04, 0.00, .50, .5, 0)),
     ('daun',      'Daun',              (0, 200, 0),     (0.96, .25, .10, .1, 0)),
     ('batu',      'Bebatuan',          (140, 140, 140), (1.00, .25, 0, .2, 0)),
     ('tanah',     'Tanah',             (150, 90, 30),   (0.98, .20, 0, .2, 0)),
-    ('air',       'Air',               (0, 255, 255),   (1.00, .10, .40, .3, .10)),
-    ('tembok',    'Tembok',            (240, 225, 160), (0.98, .05, .15, .3, .15)),
-    ('kulit',     'Kulit',             (255, 170, 140), (0.97, -.15, .30, .3, .15)),
+    ('air',       'Air',               (0, 255, 255),   (1.00, .10, .40, .3, 0)),
+    ('tembok',    'Tembok',            (240, 225, 160), (0.98, .05, .15, .3, 0)),
+    ('kulit',     'Kulit',             (255, 170, 140), (0.97, -.15, .30, .3, 0)),
     ('kayu',      'Kayu',              (200, 130, 0),   (1.00, .25, 0, .1, 0)),
     ('kendaraan', 'Kendaraan',         (255, 0, 0),     (0.93, .15, .70, .2, 0)),
     ('cahaya',    'Cahaya kuat',       (255, 255, 0),   (0.95, 0.00, 1.0, .3, 0)),
-    ('bayangan',  'Bayangan',          (90, 0, 160),    (0.92, -.20, 0, .8, .35)),
-    ('jalan',     'Jalan/aspal',       (60, 60, 110),   (0.95, .15, .20, .4, .15)),
-    ('lantai',    'Lantai indoor',     (180, 180, 80),  (0.97, .10, .25, .3, .15)),
-    ('pakaian',   'Pakaian/kain',      (255, 0, 200),   (0.97, .20, .20, .2, .05)),
+    ('bayangan',  'Bayangan',          (90, 0, 160),    (0.92, -.20, 0, .8, 0)),
+    ('jalan',     'Jalan/aspal',       (60, 60, 110),   (0.95, .15, .20, .4, 0)),
+    ('lantai',    'Lantai indoor',     (180, 180, 80),  (0.97, .10, .25, .3, 0)),
+    ('pakaian',   'Pakaian/kain',      (255, 0, 200),   (0.97, .20, .20, .2, 0)),
     ('bangunan',  'Bangunan/atap',     (255, 120, 0),   (0.98, .20, .20, .2, 0)),
     ('bunga',     'Bunga/semak',       (150, 255, 0),   (0.97, .25, .35, .1, 0)),
     ('kaca',      'Kaca/mengkilap',    (170, 220, 255), (0.97, .10, .80, .2, 0)),
@@ -61,8 +61,8 @@ def gb(a, s):
 
 
 # ------------------------------------------------------------------ model TFLite
-def tflite_classes(rgb):
-    """rgb 0..1 (h,w,3) -> peta kelas VOC seukuran gambar. Melempar galat dengan alasan yang jelas."""
+def _infer(rgb):
+    """satu potongan persegi -> peta kelas VOC 520x520"""
     from java import jclass
     tmp = tempfile.gettempdir(); os.makedirs(tmp, exist_ok=True)
     fi, fo = os.path.join(tmp, 'seg_in.bin'), os.path.join(tmp, 'seg_out.bin')
@@ -75,14 +75,26 @@ def tflite_classes(rgb):
         m = np.fromfile(fo, np.uint8)
         if m.size != 520 * 520: raise RuntimeError('ukuran keluaran %d, harus %d' % (m.size, 520 * 520))
         if m.max() > 20: raise RuntimeError('kelas di luar 0..20 (maks %d)' % m.max())
-        frac = np.bincount(m, minlength=21)[1:] / float(m.size)
-        if frac.max() > 0.85: raise RuntimeError('tidak wajar: satu kelas objek menutupi %.0f%% gambar' % (100 * frac.max()))
-        log('TFLite: %s | %.0f ms | objek %.1f%% piksel' % (r, (time.time() - t) * 1000, 100 * float((m > 0).mean())))
-        h, w = rgb.shape[:2]
-        return cv2.resize(m.reshape(520, 520), (w, h), interpolation=cv2.INTER_NEAREST)
+        log('TFLite: %s | %.0f ms' % (r, (time.time() - t) * 1000))
+        return m.reshape(520, 520)
     finally:
         for p in (fi, fo):
             if os.path.exists(p): os.remove(p)
+
+
+def tflite_classes(rgb):
+    """v35: gambar 3:4 tidak lagi dipipihkan ke persegi. Dua potongan persegi yang bertumpang tindih (resolusi lebih tinggi),
+    digabung: kelas objek menang atas latar. Melempar galat dengan alasan yang jelas."""
+    h, w = rgb.shape[:2]; s = min(h, w)
+    out = np.zeros((h, w), np.uint8)
+    boxes = [(0, 0)] if h == w else [(0, 0), (h - s, w - s)]
+    for y, x in boxes:
+        m = cv2.resize(_infer(rgb[y:y + s, x:x + s]), (s, s), interpolation=cv2.INTER_NEAREST)
+        part = out[y:y + s, x:x + s]; part[m > 0] = m[m > 0]
+    frac = np.bincount(out.ravel(), minlength=21)[1:] / float(out.size)
+    if frac.max() > 0.85: raise RuntimeError('tidak wajar: satu kelas objek menutupi %.0f%% gambar' % (100 * frac.max()))
+    log('TFLite: objek %.1f%% piksel (%d potongan)' % (100 * float((out > 0).mean()), len(boxes)))
+    return out
 
 
 # ------------------------------------------------------------------ aturan
@@ -123,7 +135,8 @@ def rules(f):
     o = {}
     bluish = sstep(f['cb'].astype(np.float32) - f['cr'].astype(np.float32), 4, 12)                  # langit condong biru; kain/abu-abu netral tidak
     sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .88, .95) * np.maximum(bluish, sstep(ev, 2.0, 3.0))) * sstep(v, .45, .6) * smooth * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
-    o['langit'] = connected(sky, 'top', .004)
+    dusk = hue(f, 190, 250) * sstep(s, .14, .28) * sstep(v, .16, .28) * (1 - sstep(std, .04, .08)) * (1 - sstep(y, .3, .5))     # v35: langit senja redup
+    o['langit'] = connected(np.maximum(sky, dusk).astype(np.float32), 'top', .002)
     green = hue(f, 65, 165) * sstep(s, .18, .3) * sstep(v, .08, .16)
     o['daun'] = green * sstep(std, .012, .03)
     near = cv2.dilate((o['daun'] > .4).astype(np.float32), np.ones((15, 15), np.uint8))
@@ -313,6 +326,68 @@ def treat(e, d, full):
     return (out * (soft / np.maximum(mx, 1e-6))[..., None]).astype(np.float32)
 
 
+AREA_PARAMS = ('sat', 'satd', 'satb', 'con', 'rng', 'det', 'lum', 'hue', 'grad')
+SKY = dict(a_langit_gstr=0.0, a_langit_gang=270.0, a_langit_ghue=265.0, a_langit_gpos=0.5)
+
+
+def sky_ramp(d, ang, pos):
+    """ramp 0..1 pada arah 'ang' derajat (0 = kanan, 90 = bawah, 270 = atas), dinormalkan ke luas langit; dihitung di proxy"""
+    m = d['masks']['langit']; h, w = m.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    t = xx * np.cos(np.radians(ang)) + yy * np.sin(np.radians(ang))
+    sel = m > .5
+    if sel.sum() < 50: return None
+    lo, hi = np.percentile(t[sel], [2, 98])
+    t = np.clip((t - lo) / max(hi - lo, 1.0), 0, 1)
+    return np.clip(t + (0.5 - pos), 0, 1).astype(np.float32)
+
+
+def user_treat(e, d, p, full):
+    """pengaturan pengguna per area (kunci a_<area>_<param>), di ruang Lab, dibatasi mask area"""
+    used = [k for k in KEYS if any(abs(p.get('a_%s_%s' % (k, n), 0.0)) > 1e-3 for n in AREA_PARAMS)]
+    gstr = p.get('a_langit_gstr', 0.0)
+    if not used and gstr <= 1e-3: return e
+    lab = cv2.cvtColor(np.clip(e, 0, 1).astype(np.float32), cv2.COLOR_RGB2LAB)
+    L, a, b = lab[..., 0].copy(), lab[..., 1].copy(), lab[..., 2].copy()
+    scale = max(1.0, max(L.shape) / 900.0)
+    for k in used:
+        w = np.clip(region(d['masks'][k], d['size'], e.shape), 0, 1).astype(np.float32)
+        if float(w.max()) < .05: continue
+        g = lambda n: float(p.get('a_%s_%s' % (k, n), 0.0))
+        # rata-rata area dari proxy yang sama untuk preview, 100% dan simpan
+        mean = d.setdefault('mean', {}).get(k)
+        if mean is None:
+            if CTX is not None and CTX[0] == 'full':
+                mean = float((L * w).sum() / max(float(w.sum()), 1.0)); d['mean'][k] = mean
+            else: mean = 50.0
+        L2 = L; a2 = a; b2 = b
+        if g('rng') != 0:                                                   # + = rentang dipadatkan, - = dilebarkan; detail tetap
+            base = R.guided(L / 100, L / 100, max(int(8 * scale), 2), .1 ** 2) * 100
+            L2 = L2 + (mean - base) * 0.5 * g('rng')
+        if g('con') != 0: L2 = mean + (L2 - mean) * (1 + 0.6 * g('con'))
+        if g('det') != 0:
+            hp = L - cv2.GaussianBlur(L, (0, 0), 1.5 * scale)
+            L2 = L2 + 1.5 * g('det') * hp * sstep(np.abs(hp), .4, 1.6)
+        if g('lum') != 0: L2 = L2 + 20 * g('lum') * sstep(L, 1, 15)          # hitam pekat tidak diangkat
+        k_c = (1 + g('sat')) * (1 + g('satd') * (1 - sstep(L, 25, 55))) * (1 + g('satb') * sstep(L, 45, 75))
+        k_c = np.maximum(k_c, 0)
+        a2 = a2 * k_c; b2 = b2 * k_c
+        if g('hue') != 0:
+            t = np.radians(45 * g('hue')); a2, b2 = a2 * np.cos(t) - b2 * np.sin(t), a2 * np.sin(t) + b2 * np.cos(t)
+        if g('grad') != 0: b2 = b2 + 14 * g('grad') * np.clip((L - 50) / 40, -1, 1)     # terang hangat, gelap sejuk
+        L = L + w * (L2 - L); a = a + w * (a2 - a); b = b + w * (b2 - b)
+    if gstr > 1e-3:
+        ramp = sky_ramp(d, p.get('a_langit_gang', 270.0), p.get('a_langit_gpos', .5))
+        if ramp is not None:
+            w = np.clip(region(d['masks']['langit'], d['size'], e.shape), 0, 1).astype(np.float32)
+            t = region(ramp, d['size'], e.shape).astype(np.float32)
+            th = np.radians(p.get('a_langit_ghue', 265.0)); k = w * gstr * t
+            a = a + k * (35 * np.cos(th) - a) * .8; b = b + k * (35 * np.sin(th) - b) * .8
+            L = L + w * gstr * (6 * (1 - t) - 14 * t) * sstep(L, 5, 30)
+    out = np.stack([np.clip(L, 0, 100), a, b], -1).astype(np.float32)
+    return np.clip(cv2.cvtColor(out, cv2.COLOR_LAB2RGB), 0, 1)
+
+
 def overlay(e, d):
     out = np.clip(e, 0, 1).astype(np.float32).copy()
     h, w = out.shape[:2]
@@ -347,7 +422,7 @@ def debug(js, out_jpg, out_txt):
     d = ensure()
     p = R.params(js); G = R._globals(p)
     plain = np.clip(ORIG(R.cam_to_lin(R._S['proxy'], p), p, G, full=False), 0, 1).astype(np.float32)
-    done = treat(plain, d, False) if d else plain
+    done = user_treat(treat(plain, d, False), d, p, False) if d else plain
     ov = overlay(done, d) if d else plain
     h = plain.shape[0]; gap = np.zeros((h, 6, 3), np.float32)
     panel = np.concatenate([plain, gap, done, gap, ov], 1)
@@ -366,6 +441,7 @@ def install(mod):
     R = mod
     if getattr(mod, '_areas_on', False): return
     mod._areas_on = True
+    mod.DEFAULTS.update({'a_%s_%s' % (k, n): 0.0 for k in KEYS for n in AREA_PARAMS}); mod.DEFAULTS.update(SKY)
     o_render, o_open, o_close, o_prev, o_crop, o_save, o_glob = (mod.render_img, mod.open_dng, mod.close, mod.preview,
                                                                  mod.crop, mod.save, mod._globals)
 
@@ -375,7 +451,7 @@ def install(mod):
         d = C.get('val')
         if d is None or cfg()[0] == 0: return e
         try:
-            out = treat(e, d, full)
+            out = user_treat(treat(e, d, full), d, p, full)
             if cfg()[1] and not C.get('saving'): out = overlay(out, d)
             return out
         except Exception as ex:

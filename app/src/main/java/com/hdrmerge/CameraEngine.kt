@@ -435,9 +435,11 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
 const val VENDOR_MODE = 40971
 
 /** v33: 9-12 frame, tiga kelompok -1,5 / 0 / +1,5 EV (sisa di atas 9 ditambahkan ke 0 EV) */
-fun planNine(base: Shot, l: LensInfo, count: Int, maxNs: Long): Pair<List<Shot>, String> {
+fun planNine(base: Shot, l: LensInfo, count: Int, maxNs: Long, shadow: Boolean = false): Pair<List<Shot>, String> {
     val n = count.coerceIn(9, 12)
-    val evs = List(3) { -1.5f } + List(n - 6) { 0f } + List(3) { 1.5f }
+    // v35 fokus bayangan: 2 x -2 (sorotan), 2 x 0 (acuan), sisanya +2 EV (mengurangi noise di area gelap)
+    val evs = if (shadow) List(2) { -2f } + List(2) { 0f } + List(n - 4) { 2f }
+              else List(3) { -1.5f } + List(n - 6) { 0f } + List(3) { 1.5f }
     val shots = evs.map { shotFor(base, it, l, maxNs) }
     val txt = "bracket $n frame | pusat ${expStr(base.expNs)} ISO ${base.iso}: " +
         shots.distinct().joinToString { "%+.1f EV = ISO %d %s".format(it.ev, it.iso, expStr(it.expNs)) }
