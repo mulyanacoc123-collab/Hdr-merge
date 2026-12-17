@@ -1,5 +1,5 @@
 import numpy as np, cv2, tifffile, glob, re, os, sys, json, gc, time, tempfile, shutil
-import wave_a, wave_b
+import wave_a, wave_b, fastmerge
 
 LOG = print                       # replaced by pipeline.py: progress lines go to a file that the app shows live
 
@@ -86,6 +86,14 @@ def neutralize_floor(m, neutral):
     P('netralisasi lantai gelap: R -%.2f DN, B -%.2f DN (lantai R/G/B %.2f/%.2f/%.2f)' % (ex[0], ex[2], *fl))
 
 
+def fast_enabled():
+    """files/sem.json kunci "fast": false = pakai merge lama (teliti, lambat)"""
+    try:
+        with open(os.path.join(os.environ.get('HOME', '.'), 'sem.json')) as f: return bool(json.load(f).get('fast', True))
+    except Exception:
+        return True
+
+
 def merge(folder, out_dng, out_tiff=None, out_prev=None):
     """merge every .dng in `folder` into one linear HDR DNG (see the pass 1-3 comments)"""
     files = sorted(glob.glob(os.path.join(folder, '**', '*.dng'), recursive=True))
@@ -120,7 +128,14 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         a, b = order[k], order[k + 1]
         ok = (G[b] > 25) & (G[b] < 0.8 * SAT) & (G[a] > 12) & (G[a] < 0.9 * SAT)
         ex = [re.search(r'iso(\d+)_(\d+)us', os.path.basename(files[j])) for j in (a, b)]
-        if ok.sum() >= 500: ratio = float(np.median(G[a][ok] / G[b][ok]))
+        if all(ex) and all(os.path.basename(files[j]).startswith('cam_') for j in (a, b)):
+            # v34: foto kamera: pakai metadata rana x ISO (ukuran per piksel meleset bila HP goyang); distribusi terang hanya koreksi kecil
+            meta_r = float(np.prod([float(v) for v in ex[0].groups()]) / np.prod([float(v) for v in ex[1].groups()]))
+            qs = np.arange(40, 91, 5); qa = np.percentile(G[a][::4, ::4], qs); qb = np.percentile(G[b][::4, ::4], qs)
+            good = (qb > 25) & (qb < 0.8 * SAT) & (qa > 12) & (qa < 0.9 * SAT)
+            r_q = float(np.median(qa[good] / qb[good])) if good.sum() >= 3 else meta_r
+            ratio = r_q if abs(np.log2(max(r_q, 1e-6) / meta_r)) < 0.15 else meta_r
+        elif ok.sum() >= 500: ratio = float(np.median(G[a][ok] / G[b][ok]))
         elif all(ex):
             ratio = float(np.prod([float(v) for v in ex[0].groups()]) / np.prod([float(v) for v in ex[1].groups()]))
             P('frame terlalu gelap untuk diukur: rasio eksposur diambil dari metadata')
@@ -148,98 +163,104 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
             P('acuan dipindah ke frame yang %.0f%% lebih tajam' % (100 * (shp[best] / shp[ref] - 1))); ref = best
     P('reference frame:', os.path.basename(files[ref]))
 
-    # ---------- pass 2: demosaic + align, spill to disk ----------
-    tmp = tempfile.mkdtemp(prefix='mm_')
-    P('garis vertikal dikoreksi (DN, 0 = tidak terdeteksi):', ', '.join('%.1f' % stripes.get(i, 0) for i in range(n)))
-    fr = demosaic(load(ref)); H, W = fr.shape[:2]
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    prep = lambda x: (np.clip((np.clip(luma(x) / SAT, 0, 1) ** (1 / 2.2)), 0, 1) * 255).astype(np.uint8)
-    pr = cv2.GaussianBlur(prep(fr / expo[ref]).astype(np.float32), (0, 0), 1.5).astype(np.uint8)
-    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-    dis.setVariationalRefinementIterations(10); dis.setPatchSize(12); dis.setPatchStride(4)
-    paths = []
-    for i in range(n):
-        if i == ref: x = fr
-        else:
-            x0 = demosaic(load(i))
-            cur = cv2.GaussianBlur(prep(x0 / expo[i]).astype(np.float32), (0, 0), 1.5).astype(np.uint8)
-            mx_, my_, how = wave_b.align_maps(pr, cur, dis)
-            mag = np.hypot(mx_ - xx, my_ - yy); P('  frame %d/%d aligned: motion mean %.1f px, p99 %.1f px (%s)' % (i + 1, n, mag.mean(), np.percentile(mag, 99), how))
-            x = np.stack([cv2.remap(x0[..., c], mx_, my_, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT) for c in range(3)], -1)
-            x = np.minimum(x, x0.max()); del x0, mag, mx_, my_
-        p = os.path.join(tmp, 'f%d.npy' % i); np.save(p, (x / expo[i]).astype(np.float16 if SAT / expo.min() < 30000 else np.float32)); paths.append(p)
-        if i != ref: del x
-        gc.collect()
-    del fr, yy, xx
-    mm = [np.load(p, mmap_mode='r') for p in paths]
-
-    # ---------- frame sharpness (motion blur), terkoreksi noise: which frames may supply fine detail ----------
-    D = np.ones(n, bool)
-    vals = [v for v in shp if v is not None]
-    if len(vals) >= 2:
-        gmax = max(vals)
+    fast = fast_enabled()
+    if fast:
+        H, W = None, None
+        merged, var_map = fastmerge.merge(load, files, expo, ref, ab, shp, SAT, demosaic, P)
+        veil, motion, share, sd_gain = {}, {}, None, []
+    else:
+        # ---------- pass 2: demosaic + align, spill to disk ----------
+        tmp = tempfile.mkdtemp(prefix='mm_')
+        P('garis vertikal dikoreksi (DN, 0 = tidak terdeteksi):', ', '.join('%.1f' % stripes.get(i, 0) for i in range(n)))
+        fr = demosaic(load(ref)); H, W = fr.shape[:2]
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        prep = lambda x: (np.clip((np.clip(luma(x) / SAT, 0, 1) ** (1 / 2.2)), 0, 1) * 255).astype(np.uint8)
+        pr = cv2.GaussianBlur(prep(fr / expo[ref]).astype(np.float32), (0, 0), 1.5).astype(np.uint8)
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        dis.setVariationalRefinementIterations(10); dis.setPatchSize(12); dis.setPatchStride(4)
+        paths = []
         for i in range(n):
-            if shp[i] is not None: D[i] = (shp[i] / gmax) ** 2 >= 0.75          # perbandingan energi detail
-        P('frame sharpness (1.0 = sharpest, - = terlalu noise untuk dinilai):', ', '.join('%s %s' % (os.path.basename(files[i])[-24:-4], '-' if shp[i] is None else '%.2f' % (shp[i] / gmax)) for i in range(n)))
-    D[ref] = True
-    transfer = (not D.all()) and D.sum() >= 1
-    if transfer: P('motion blur detected -> fine detail taken from %d sharper frames; blurred frames only fill dark areas' % int(D.sum()))
+            if i == ref: x = fr
+            else:
+                x0 = demosaic(load(i))
+                cur = cv2.GaussianBlur(prep(x0 / expo[i]).astype(np.float32), (0, 0), 1.5).astype(np.uint8)
+                mx_, my_, how = wave_b.align_maps(pr, cur, dis)
+                mag = np.hypot(mx_ - xx, my_ - yy); P('  frame %d/%d aligned: motion mean %.1f px, p99 %.1f px (%s)' % (i + 1, n, mag.mean(), np.percentile(mag, 99), how))
+                x = np.stack([cv2.remap(x0[..., c], mx_, my_, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT) for c in range(3)], -1)
+                x = np.minimum(x, x0.max()); del x0, mag, mx_, my_
+            p = os.path.join(tmp, 'f%d.npy' % i); np.save(p, (x / expo[i]).astype(np.float16 if SAT / expo.min() < 30000 else np.float32)); paths.append(p)
+            if i != ref: del x
+            gc.collect()
+        del fr, yy, xx
+        mm = [np.load(p, mmap_mode='r') for p in paths]
 
-    # ---------- pass 3: strip-wise noise-weighted merge ----------
-    a_i = np.array([v[0] for v in ab], np.float32)[:, None, None, None]; b_i = np.array([v[1] for v in ab], np.float32)[:, None, None]
-    P('model noise:', 'SENSOR_NOISE_PROFILE' if side.get('noise') else 'perkiraan dari ISO', '(a, b):', ', '.join('(%.3f, %.2f)' % tuple(v) for v in ab))
-    veil = wave_a.veil_weights(mm, expo, centers[0] if centers else ref, SAT) if side.get('antiveil', True) else {}
-    for i, w_ in veil.items(): P('anti-kabut %s: bobot rata-rata %.2f, dipotong > 50%% pada %.1f%% piksel' % (os.path.basename(files[i])[-24:-4], float(w_.astype(np.float32).mean()), 100 * float((w_ < 0.5).mean())))
-    motion = wave_b.motion_weights(mm, expo, ref, [v[0] for v in ab], [v[1] for v in ab], SAT) if side.get('motion', True) else {}
-    for i, w_ in motion.items(): P('gerakan/lembut %s: bobot rata-rata %.2f, ditolak (< 0,5) %.1f%% piksel' % (os.path.basename(files[i])[-24:-4], float(w_.astype(np.float32).mean()), 100 * float((w_ < 0.5).mean())))
-    var_map = np.zeros((H, W), np.float32)
-    dg_k = np.full((n, 1, 1), 9.0, np.float32)                               # deghost: frame yang lebih terang dari pusat diperiksa lebih ketat
-    if side.get('antiveil', True): dg_k[expo > 1.3 * expo[centers[0] if centers else ref]] = 1.0
-    E = expo.astype(np.float32)[:, None, None, None]
-    merged = np.zeros((H, W, 3), np.float32); share = np.zeros(n); sd_gain = []; eff_all = []
-    if transfer: merged2 = np.zeros((H, W, 3), np.float32); sd2 = np.full((H, W), 1e6, np.float32)
-    for r0 in range(0, H, STEP):
-        r1 = min(H, r0 + STEP)
-        Sn = np.stack([np.asarray(m_[r0:r1], np.float32) for m_ in mm])       # normalised to brightest-frame units
-        X = Sn * E                                                             # each frame's own raw units
-        Xl = X[..., 0] * 0.3 + X[..., 1] * 0.55 + X[..., 2] * 0.15; El = E[..., 0]; Sl = Xl / El
-        var = (a_i[..., 0] * np.clip(Xl, 0, None) + b_i) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
-        wsat = 1 - sstep_((X.max(-1) / SAT - ROLLOFF) / (0.97 - ROLLOFF))              # v33: gulung sorotan halus, mulai 0,85
-        for i in range(n): wsat[i] = cv2.erode(wsat[i], np.ones((5, 5), np.uint8))       # tetangga area clip (bloom/demosaic) tidak dipakai
-        ref_ok = wsat[ref].copy()
-        for i, w_ in veil.items(): wsat[i] *= w_[r0:r1]
-        for i, w_ in motion.items(): wsat[i] *= w_[r0:r1]
-        # v33: frame yang lebih gelap dari acuan hanya mengisi midtone -> sorotan (di bayangan isinya noise / sisa black level)
-        yr = cv2.GaussianBlur((Sl[ref] * E[ref, 0, 0] / SAT).astype(np.float32), (0, 0), 3.0)
-        mid = np.maximum(sstep_((yr - 0.04) / 0.16), 1 - ref_ok)
-        for i in range(n):
-            if expo[i] < 0.7 * expo[ref]: wsat[i] *= mid
-        rs = Sl[ref]; rv = var[ref]
-        wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(dg_k * (var + rv), 1e-3)) ** 2); wg += (1 - ref_ok) * (1 - wg); wg[ref] = 1     # acuan clip: jangan dipakai menilai ghost
-        w = wsat * wg / var; dead = w.sum(0) < 1e-9; w[int(np.argmin(expo))][dead] = 1
-        ws = np.maximum(w.sum(0), 1e-9); var_map[r0:r1] = 1.0 / ws
-        merged[r0:r1] = (w[..., None] * Sn).sum(0) / ws[..., None]
+        # ---------- frame sharpness (motion blur), terkoreksi noise: which frames may supply fine detail ----------
+        D = np.ones(n, bool)
+        vals = [v for v in shp if v is not None]
+        if len(vals) >= 2:
+            gmax = max(vals)
+            for i in range(n):
+                if shp[i] is not None: D[i] = (shp[i] / gmax) ** 2 >= 0.75          # perbandingan energi detail
+            P('frame sharpness (1.0 = sharpest, - = terlalu noise untuk dinilai):', ', '.join('%s %s' % (os.path.basename(files[i])[-24:-4], '-' if shp[i] is None else '%.2f' % (shp[i] / gmax)) for i in range(n)))
+        D[ref] = True
+        transfer = (not D.all()) and D.sum() >= 1
+        if transfer: P('motion blur detected -> fine detail taken from %d sharper frames; blurred frames only fill dark areas' % int(D.sum()))
+
+        # ---------- pass 3: strip-wise noise-weighted merge ----------
+        a_i = np.array([v[0] for v in ab], np.float32)[:, None, None, None]; b_i = np.array([v[1] for v in ab], np.float32)[:, None, None]
+        P('model noise:', 'SENSOR_NOISE_PROFILE' if side.get('noise') else 'perkiraan dari ISO', '(a, b):', ', '.join('(%.3f, %.2f)' % tuple(v) for v in ab))
+        veil = wave_a.veil_weights(mm, expo, centers[0] if centers else ref, SAT) if side.get('antiveil', True) else {}
+        for i, w_ in veil.items(): P('anti-kabut %s: bobot rata-rata %.2f, dipotong > 50%% pada %.1f%% piksel' % (os.path.basename(files[i])[-24:-4], float(w_.astype(np.float32).mean()), 100 * float((w_ < 0.5).mean())))
+        motion = wave_b.motion_weights(mm, expo, ref, [v[0] for v in ab], [v[1] for v in ab], SAT) if side.get('motion', True) else {}
+        for i, w_ in motion.items(): P('gerakan/lembut %s: bobot rata-rata %.2f, ditolak (< 0,5) %.1f%% piksel' % (os.path.basename(files[i])[-24:-4], float(w_.astype(np.float32).mean()), 100 * float((w_ < 0.5).mean())))
+        var_map = np.zeros((H, W), np.float32)
+        dg_k = np.full((n, 1, 1), 9.0, np.float32)                               # deghost: frame yang lebih terang dari pusat diperiksa lebih ketat
+        if side.get('antiveil', True): dg_k[expo > 1.3 * expo[centers[0] if centers else ref]] = 1.0
+        E = expo.astype(np.float32)[:, None, None, None]
+        merged = np.zeros((H, W, 3), np.float32); share = np.zeros(n); sd_gain = []; eff_all = []
+        if transfer: merged2 = np.zeros((H, W, 3), np.float32); sd2 = np.full((H, W), 1e6, np.float32)
+        for r0 in range(0, H, STEP):
+            r1 = min(H, r0 + STEP)
+            Sn = np.stack([np.asarray(m_[r0:r1], np.float32) for m_ in mm])       # normalised to brightest-frame units
+            X = Sn * E                                                             # each frame's own raw units
+            Xl = X[..., 0] * 0.3 + X[..., 1] * 0.55 + X[..., 2] * 0.15; El = E[..., 0]; Sl = Xl / El
+            var = (a_i[..., 0] * np.clip(Xl, 0, None) + b_i) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
+            wsat = 1 - sstep_((X.max(-1) / SAT - ROLLOFF) / (0.97 - ROLLOFF))              # v33: gulung sorotan halus, mulai 0,85
+            for i in range(n): wsat[i] = cv2.erode(wsat[i], np.ones((5, 5), np.uint8))       # tetangga area clip (bloom/demosaic) tidak dipakai
+            ref_ok = wsat[ref].copy()
+            for i, w_ in veil.items(): wsat[i] *= w_[r0:r1]
+            for i, w_ in motion.items(): wsat[i] *= w_[r0:r1]
+            # v33: frame yang lebih gelap dari acuan hanya mengisi midtone -> sorotan (di bayangan isinya noise / sisa black level)
+            yr = cv2.GaussianBlur((Sl[ref] * E[ref, 0, 0] / SAT).astype(np.float32), (0, 0), 3.0)
+            mid = np.maximum(sstep_((yr - 0.04) / 0.16), 1 - ref_ok)
+            for i in range(n):
+                if expo[i] < 0.7 * expo[ref]: wsat[i] *= mid
+            rs = Sl[ref]; rv = var[ref]
+            wg = 1 / (1 + ((Sl - rs) ** 2 / np.maximum(dg_k * (var + rv), 1e-3)) ** 2); wg += (1 - ref_ok) * (1 - wg); wg[ref] = 1     # acuan clip: jangan dipakai menilai ghost
+            w = wsat * wg / var; dead = w.sum(0) < 1e-9; w[int(np.argmin(expo))][dead] = 1
+            ws = np.maximum(w.sum(0), 1e-9); var_map[r0:r1] = 1.0 / ws
+            merged[r0:r1] = (w[..., None] * Sn).sum(0) / ws[..., None]
+            if transfer:
+                w2 = w * D[:, None, None]; s2 = w2.sum(0); ok2 = s2 > 1e-9; s2 = np.maximum(s2, 1e-9)
+                m2 = (w2[..., None] * Sn).sum(0) / s2[..., None]
+                merged2[r0:r1] = np.where(ok2[..., None], m2, merged[r0:r1]); sd2[r0:r1] = np.where(ok2, np.sqrt(1.0 / s2), 1e6)
+            for i in range(n): share[i] += float((w[i] / ws).mean()) * (r1 - r0)
+            s = luma(merged[r0:r1]); band = (s > 20) & (s < 80)                   # shadow band (brightest-frame units)
+            if band.any():
+                v_single = (a_i[longest, 0, 0, 0] * np.clip(s[band], 0, None) + b_i[longest, 0, 0])  # noise variance of the longest frame alone
+                v_eff = 1.0 / ws[band]
+                sd_gain.append(np.median(np.sqrt(v_single / np.maximum(v_eff, 1e-9))))
+        shutil.rmtree(tmp, ignore_errors=True)
+        share /= H
         if transfer:
-            w2 = w * D[:, None, None]; s2 = w2.sum(0); ok2 = s2 > 1e-9; s2 = np.maximum(s2, 1e-9)
-            m2 = (w2[..., None] * Sn).sum(0) / s2[..., None]
-            merged2[r0:r1] = np.where(ok2[..., None], m2, merged[r0:r1]); sd2[r0:r1] = np.where(ok2, np.sqrt(1.0 / s2), 1e6)
-        for i in range(n): share[i] += float((w[i] / ws).mean()) * (r1 - r0)
-        s = luma(merged[r0:r1]); band = (s > 20) & (s < 80)                   # shadow band (brightest-frame units)
-        if band.any():
-            v_single = (a_i[longest, 0, 0, 0] * np.clip(s[band], 0, None) + b_i[longest, 0, 0])  # noise variance of the longest frame alone
-            v_eff = 1.0 / ws[band]
-            sd_gain.append(np.median(np.sqrt(v_single / np.maximum(v_eff, 1e-9))))
-    shutil.rmtree(tmp, ignore_errors=True)
-    share /= H
-    if transfer:
-        lp = lambda x, s: cv2.GaussianBlur(x, (0, 0), s)
-        hf = merged2 - lp(merged2, 6.0); core = np.sign(hf) * np.maximum(np.abs(hf) - 1.5 * sd2[..., None], 0)     # noise-cored detail of the sharp frames
-        fill = lp(merged, 6.0) + core                                                                              # blurred long frame (clean) + sharp detail
-        snr = lp(luma(merged2), 3.0) / np.maximum(lp(sd2, 3.0), 1e-6)
-        al = sstep_((snr - 4.0) / 6.0)[..., None]                                                                  # enough signal in the sharp frames -> use them directly
-        merged = al * merged2 + (1 - al) * fill
-        P('detail transfer: %.0f%% of pixels taken directly from the sharp frames' % (100 * float(al.mean())))
-        del merged2, sd2, hf, core, fill, snr, al
+            lp = lambda x, s: cv2.GaussianBlur(x, (0, 0), s)
+            hf = merged2 - lp(merged2, 6.0); core = np.sign(hf) * np.maximum(np.abs(hf) - 1.5 * sd2[..., None], 0)     # noise-cored detail of the sharp frames
+            fill = lp(merged, 6.0) + core                                                                              # blurred long frame (clean) + sharp detail
+            snr = lp(luma(merged2), 3.0) / np.maximum(lp(sd2, 3.0), 1e-6)
+            al = sstep_((snr - 4.0) / 6.0)[..., None]                                                                  # enough signal in the sharp frames -> use them directly
+            merged = al * merged2 + (1 - al) * fill
+            P('detail transfer: %.0f%% of pixels taken directly from the sharp frames' % (100 * float(al.mean())))
+            del merged2, sd2, hf, core, fill, snr, al
     clamp_highlight(merged, np.mean([m['neutral'] for m in metas], 0), SAT / float(expo.min()))
     np.minimum(var_map, 1e5, out=var_map)
     wave_a.chroma_nr(merged, var_map); del var_map, veil, motion
@@ -250,8 +271,9 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         P('lens shading: peta kamera %dx%d diterapkan, gain maksimum %.2fx' % (int(lsc['cols']), int(lsc['rows']), gmax))
     else: P('lens shading: tidak diterapkan (%s)' % side.get('lsc_note', 'tidak ada peta'))
     peak = float(np.percentile(merged.max(-1), 99.995))
-    P('share of final signal per frame:', ', '.join('%.2f' % s for s in share))
-    P('shadow noise: about %.2fx lower than the longest single frame' % (np.median(sd_gain) if sd_gain else float('nan')))
+    if share is not None:
+        P('share of final signal per frame:', ', '.join('%.2f' % s for s in share))
+        P('shadow noise: about %.2fx lower than the longest single frame' % (np.median(sd_gain) if sd_gain else float('nan')))
     P('highlight headroom: %.2f stops above the brightest frame clip point' % np.log2(max(peak, SAT) / SAT))
 
     # ---------- write linear DNG ----------

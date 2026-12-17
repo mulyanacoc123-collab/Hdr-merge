@@ -332,12 +332,14 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     var semInfo by mutableStateOf("")
     var mergeDn by mutableStateOf(1f)                          // denoise saat merge: 0 mati, 0,6 lembut, 1 normal, 1,5 kuat
 
+    var mergeFast by mutableStateOf(true)                      // v34: merge cepat (fastmerge.py); false = merge lama
+
     private fun semWrite() {
-        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay); put("mf", mergeDn.toDouble()) }.toString()) }
+        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay); put("mf", mergeDn.toDouble()); put("fast", mergeFast) }.toString()) }
     }
 
     init {
-        runCatching { val o = JSONObject(File(app.filesDir, "sem.json").readText()); semMode = o.optInt("mode", 3).coerceIn(0, 3); mergeDn = o.optDouble("mf", 1.0).toFloat() }
+        runCatching { val o = JSONObject(File(app.filesDir, "sem.json").readText()); semMode = o.optInt("mode", 3).coerceIn(0, 3); mergeDn = o.optDouble("mf", 1.0).toFloat(); mergeFast = o.optBoolean("fast", true) }
         semWrite()                                              // overlay selalu mulai mati
     }
 
@@ -351,6 +353,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun toggleMergeFast(on: Boolean) { mergeFast = on; semWrite() }
     fun chooseMergeDn(v: Float) { mergeDn = v; semWrite() }
     fun chooseSem(m: Int) { semMode = m; semRefresh() }
     fun toggleSemOverlay(on: Boolean) { semOverlay = on; semRefresh() }
