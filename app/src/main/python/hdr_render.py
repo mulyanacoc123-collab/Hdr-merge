@@ -6,6 +6,7 @@ v3: (1) warna di luar gamut sRGB TIDAK lagi dipotong per kanal (itu penyebab bun
     denoise chroma, (4) jangkauan slider lama diperbesar.
 """
 import numpy as np, cv2, tifffile, json
+from fast3 import cmax, cmin, cmean
 
 LOG = print                       # replaced by pipeline.py: progress lines go to a file that the app shows live
 
@@ -70,13 +71,13 @@ def lab2lin(L, a, b):
 def lab2rgb_gm(L, a, b):
     """Lab -> sRGB. Di luar gamut: kurangi chroma (hue dan terang tetap), bukan memotong kanal. Hasilnya tetap bergradasi."""
     rgb = lab2lin(L, a, b)
-    bad = (rgb.min(-1) < -1e-4) | (rgb.max(-1) > 1.0001)
+    bad = (cmin(rgb) < -1e-4) | (cmax(rgb) > 1.0001)
     if bad.any():
         Lb, ab, bb = L[bad], a[bad], b[bad]
         lo = np.zeros_like(Lb); hi = np.ones_like(Lb)
         for _ in range(7):
             mid = (lo + hi) / 2; r = lab2lin(Lb, ab * mid, bb * mid)
-            ok = (r.min(-1) >= -1e-4) & (r.max(-1) <= 1.0001)
+            ok = (cmin(r) >= -1e-4) & (cmax(r) <= 1.0001)
             lo = np.where(ok, mid, lo); hi = np.where(ok, hi, mid)
         rgb[bad] = lab2lin(Lb, ab * lo, bb * lo)
     return enc_s(np.clip(rgb, 0, 1))
@@ -108,7 +109,7 @@ def read_dng(path):
     cam = (d * 2.0 ** be).astype(np.float32)             # linear camera RGB, 1.0 = clip point of the brightest frame
     if 'hdr_shoulder=' in desc:                           # sorotan ditekan saat disimpan (rentang adegan terlalu lebar untuk 16-bit linear): balikkan persis
         x0, T = [float(v) for v in desc.split('hdr_shoulder=')[1].split()[0].split(',')]
-        M = cam.max(-1); big = M > x0; fct = np.ones_like(M); fct[big] = (x0 + T * np.expm1((M[big] - x0) / T)) / M[big]
+        M = cmax(cam); big = M > x0; fct = np.ones_like(M); fct[big] = (x0 + T * np.expm1((M[big] - x0) / T)) / M[big]
         cam *= fct[..., None]; del M, big, fct
     k = {6: -1, 3: 2, 8: 1}.get(orient, 0)
     if k: cam = np.ascontiguousarray(np.rot90(cam, k=k))   # upright
@@ -170,7 +171,7 @@ def cam_to_lin(cam, p, off=(0, 0), full=None):
     else:
         d65n = cm @ D65; d65n = d65n / d65n[1]
         lin = ((((cam * gains / neutral) * d65n) @ np.linalg.inv(cm).T) @ X2S.T).astype(np.float32)
-    Y = np.maximum(lum(lin), 0)[..., None]; mn = lin.min(-1, keepdims=True)
+    Y = np.maximum(lum(lin), 0)[..., None]; mn = cmin(lin)[..., None]
     k = np.where(mn < 0, Y / np.maximum(Y - mn, 1e-9), 1.0).astype(np.float32)
     return np.maximum(Y + k * (lin - Y), 0).astype(np.float32)
 
@@ -185,7 +186,7 @@ def _ai_apply(x, p):
         t0 = time.time()
         y = A.restore(x, r, p['ai'], to_model=lambda t: A.enc(np.clip(t * sc, 0, 1)), from_model=lambda e: A.dec(e) / sc,
                       progress=lambda d, n: P('AI: tile %d/%d' % (d, n)))
-        hi = sstep((np.max(x * sc, -1) - 0.85) / 0.15)[..., None]                                            # sorotan > 1 tidak dilihat model: pertahankan aslinya
+        hi = sstep((cmax(x * sc) - 0.85) / 0.15)[..., None]                                            # sorotan > 1 tidak dilihat model: pertahankan aslinya
         y = y * (1 - hi) + x * hi
         P('AI restorasi: %.1f s, model %s, kekuatan %.2f, tile %d' % (time.time() - t0, r.name, p['ai'], r.tile))
         return y.astype(np.float32), True
@@ -490,7 +491,7 @@ def open_dng(path, scale=1.0):
         top = max(float(np.percentile(yl, 99.5)), 1e-6); _S['nz'] = (cen * top, sg * top, float(max(cam.shape[:2])))
     except Exception as e_: P('tabel noise gagal: %r' % (e_,))
     P('studio: %dx%d px loaded, preview %dx%d' % (cam.shape[1], cam.shape[0], _S['proxy'].shape[1], _S['proxy'].shape[0]))
-    d = cam[::8, ::8]; mx = d.max(-1)
+    d = cam[::8, ::8]; mx = cmax(d)
     P('diag: opencv %s numpy %s | max-kanal p1 %.5f p50 %.4f p99 %.3f maks %.1f | piksel < 0.002: %.0f%%' % (cv2.__version__, np.__version__, np.percentile(mx, 1), np.percentile(mx, 50), np.percentile(mx, 99), mx.max(), 100 * float((mx < 0.002).mean())))
 
 

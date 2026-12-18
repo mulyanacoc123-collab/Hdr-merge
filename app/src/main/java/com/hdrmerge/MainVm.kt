@@ -70,6 +70,10 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("wp_rng", "Jangkauan titik putih (kanan = sampai lebih jauh ke bawah dari putih)", 0f, 1f, 0.5f),
         Spec("wp_tint", "Tint titik putih (← kebiruan   kekuningan →)", -1f, 1f, 0f),
         Spec("wp_sat", "Saturasi khusus area titik putih", -1f, 1f, 0f),
+        Spec("wp_gstr", "Gradasi buatan di area titik putih (langit terang): kekuatan", 0f, 1f, 0f),
+        Spec("wp_gang", "Arah gradasi (derajat: 0 kanan, 90 bawah, 270 atas)", 0f, 360f, 270f),
+        Spec("wp_ghue", "Warna gradasi (hue: 40 merah, 70 jingga, 265 biru, 320 ungu)", 0f, 360f, 265f),
+        Spec("wp_gpos", "Posisi gradasi", 0f, 1f, 0.5f),
     ),
     "Area gelap (kepekatan, saturasi, tepi)" to listOf(
         Spec("dk_val", "Kepekatan nilai gelap (kanan = lebih pekat, kiri = lebih terang)", -1f, 1f, 0f),

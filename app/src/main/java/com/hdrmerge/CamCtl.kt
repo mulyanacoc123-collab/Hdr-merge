@@ -310,8 +310,8 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         if (nine && mode != 1 && freeB < 2_500_000_000L) log("PERINGATAN: ruang kosong ${freeB / 1_000_000} MB; merge 9 frame 16 MP butuh sekitar 2 GB")
         val handNs = (handCapMs * 1e6f).toLong()
         val (shots, txt) = when {
-            mode == 2 && nine && l.manual -> planNine(engine.meterShot(), l, night, if (tripod || steady.steady) 1_000_000_000L else maxOf(handNs, 100_000_000L), shadowBurst)
-            mode == 0 && nine && l.manual -> planNine(engine.meterShot(), l, 9, if (tripod || steady.steady) 500_000_000L else handNs, shadowBurst)
+            mode == 2 && nine && l.manual -> planNight(engine.meterShot(), info, l, steady.rms, tripod, night)
+            mode == 0 && nine && l.manual -> planAdaptive(engine.meterShot(), info, l, if (tripod || steady.steady) 500_000_000L else handNs, shadowBurst)
             mode == 2 -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, night, (maxOf(handCapMs, 100f) * 1e6f).toLong())
             mode == 0 && smartAe && l.manual -> planSmart(engine.meterShot(), info, l, tripod || steady.steady, 0, (handCapMs * 1e6f).toLong())
             mode == 0 -> planAuto(engine.meterShot(), engine.hist, l, brightEv)

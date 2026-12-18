@@ -263,7 +263,7 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(0f to "tidak", 1f to "+1 EV", 2f to "+2 EV", 4f to "+4 EV").forEach { (v, n) -> FilterChip(cam.brightEv == v, { cam.brightEv = v }, { Text(n, fontSize = 11.sp) }) }
         }
-        Opt("Bracket 9 frame (3 kelompok -1,5 / 0 / +1,5 EV; MALAM 9-12). Menggantikan Smart AE", cam.nine) { cam.nine = it }
+        Opt("Bracket otomatis: FOTO 3-9 frame menurut terang (cepat di adegan terang); MALAM = rana panjang menurut goyangan HP. Menggantikan Smart AE", cam.nine) { cam.nine = it }
         Opt("Fokus bayangan: 2x -2 EV, 2x 0 EV, sisanya +2 EV (mati = 3 kelompok -1,5/0/+1,5)", cam.shadowBurst) { cam.shadowBurst = it }
         Opt("Sensor penuh 16 MP (mode sesi 40971, OnePlus). Histogram viewfinder mati", cam.fullSensor) { cam.toggleFullSensor(it) }
         Opt("Merge cepat (bergaya gcam). Matikan = merge lama: lebih lambat, sedikit lebih tajam", vm.mergeFast) { vm.toggleMergeFast(it) }

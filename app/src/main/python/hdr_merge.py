@@ -1,5 +1,6 @@
 import numpy as np, cv2, tifffile, glob, re, os, sys, json, gc, time, tempfile, shutil
 import wave_a, wave_b, fastmerge
+from fast3 import cmax, cmin, cmean
 
 LOG = print                       # replaced by pipeline.py: progress lines go to a file that the app shows live
 
@@ -38,8 +39,8 @@ def read_meta(f):
                     make=str(tagval(tg, 'Make', 'OnePlus')), model=str(tagval(tg, 'Model', 'IN2019')))
 
 
-def load_bayer(f, bl):
-    a = tifffile.imread(f).astype(np.float32)
+def load_bayer(f, bl, raw=None):
+    a = (tifffile.imread(f) if raw is None else raw).astype(np.float32)
     a[0::2, 0::2] -= bl[0]; a[0::2, 1::2] -= bl[1]; a[1::2, 0::2] -= bl[2]; a[1::2, 1::2] -= bl[3]
     return a
 
@@ -61,7 +62,7 @@ def clamp_highlight(m, neutral, clip, step=400):
     ratio = (neutral / neutral[1]).astype(np.float32)
     for r0 in range(0, m.shape[0], step):
         b = m[r0:r0 + step]
-        t = sstep_((b.max(-1) / clip - ROLLOFF) / 0.12)[..., None]
+        t = sstep_((cmax(b) / clip - ROLLOFF) / 0.12)[..., None]
         if t.max() <= 0: continue
         g = b[..., 1:2].copy()                                             # v37: hijau dipertahankan (dulu dinaikkan s/d 2x -> rentang palsu)
         b += t * (g * ratio - b)
@@ -111,8 +112,15 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     except Exception: pass
     stripes = {}
 
+    rawc = {}; sc = {}                                                                 # v39: mosaik mentah dibaca sekali (bila muat) + offset garis tersimpan
+    keep_raw = n * os.path.getsize(files[0]) < 450e6
+
     def load(i):
-        a = load_bayer(files[i], metas[i]['bl']); stripes[i] = wave_a.destripe(a, SAT)
+        raw = rawc.get(i)
+        if raw is None:
+            raw = tifffile.imread(files[i])
+            if keep_raw: rawc[i] = raw
+        a = load_bayer(files[i], metas[i]['bl'], raw); stripes[i] = wave_a.destripe(a, SAT, sc, i)
         return a
 
     # ---------- pass 1: exposures ----------
@@ -225,7 +233,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
             X = Sn * E                                                             # each frame's own raw units
             Xl = X[..., 0] * 0.3 + X[..., 1] * 0.55 + X[..., 2] * 0.15; El = E[..., 0]; Sl = Xl / El
             var = (a_i[..., 0] * np.clip(Xl, 0, None) + b_i) / El ** 2                      # ONE weight per pixel, shared by R, G and B (no colour blotches)
-            wsat = 1 - sstep_((X.max(-1) / SAT - ROLLOFF) / (0.97 - ROLLOFF))              # v33: gulung sorotan halus, mulai 0,85
+            wsat = 1 - sstep_((cmax(X) / SAT - ROLLOFF) / (0.97 - ROLLOFF))              # v33: gulung sorotan halus, mulai 0,85
             for i in range(n): wsat[i] = cv2.erode(wsat[i], np.ones((5, 5), np.uint8))       # tetangga area clip (bloom/demosaic) tidak dipakai
             ref_ok = wsat[ref].copy()
             for i, w_ in veil.items(): wsat[i] *= w_[r0:r1]
@@ -270,7 +278,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
         gmax = wave_a.apply_shading(merged, lsc, SAT / float(expo.min()))
         P('lens shading: peta kamera %dx%d diterapkan, gain maksimum %.2fx' % (int(lsc['cols']), int(lsc['rows']), gmax))
     else: P('lens shading: tidak diterapkan (%s)' % side.get('lsc_note', 'tidak ada peta'))
-    peak = float(np.percentile(merged.max(-1), 99.995))
+    peak = float(np.percentile(cmax(merged), 99.995))
     if share is not None:
         P('share of final signal per frame:', ', '.join('%.2f' % s for s in share))
         P('shadow noise: about %.2fx lower than the longest single frame' % (np.median(sd_gain) if sd_gain else float('nan')))

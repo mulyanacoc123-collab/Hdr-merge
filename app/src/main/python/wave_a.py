@@ -1,5 +1,6 @@
 """Wave A (v24): garis vertikal, anti-kabut, lens shading, denoise warna berbasis noise, noise profile, matriks warna menurut suhu warna."""
 import numpy as np, cv2
+from fast3 import cmax, cmin, cmean
 
 LUMA = (0.3, 0.55, 0.15)
 D50 = np.array([0.9642, 1.0, 0.8251])
@@ -11,7 +12,7 @@ def sstep(t):
     t = np.clip(t, 0, 1); return t * t * (3 - 2 * t)
 
 
-def destripe(a, sat):
+def destripe(a, sat, cache=None, key=None):
     """a: mosaik float (black sudah dikurangi), diubah di tempat. Offset per kolom tiap bidang CFA, diukur di piksel gelap datar.
     Hanya diterapkan bila polanya sama di paruh atas dan bawah (ciri sensor, bukan noise). Kembalikan amplitudo terbesar (DN)."""
     amp = 0.0
@@ -19,6 +20,11 @@ def destripe(a, sat):
         for x in (0, 1):
             q = a[y::2, x::2]; h, w = q.shape
             if h < 400 or w < 64: continue
+            if cache is not None and (key, y, x) in cache:                         # v39: pembacaan kedua frame yang sama memakai offset tersimpan
+                off_c, amp_c = cache[(key, y, x)]
+                if off_c is not None: q -= off_c[None, :]; amp = max(amp, amp_c)
+                continue
+            if cache is not None: cache[(key, y, x)] = (None, 0.0)
             L = cv2.blur(q, (8, 1), anchor=(7, 0)); L = np.concatenate([L[:, :1], L[:, :-1]], 1)     # rata-rata 8 tetangga kiri
             R = cv2.blur(q, (8, 1), anchor=(0, 0)); R = np.concatenate([R[:, 1:], R[:, -1:]], 1)      # dan 8 tetangga kanan
             base = (L + R) / 2; hp = q - base; dark = base < 0.15 * sat
@@ -39,7 +45,8 @@ def destripe(a, sat):
             if var_off < 2.25 * var_err: continue
             off = np.clip(off * max(0.0, 1 - var_err / var_off), -min(3 * sig, 8.0), min(3 * sig, 8.0))
             q -= off.astype(np.float32)[None, :]
-            amp = max(amp, float(np.percentile(np.abs(off), 98)))
+            amp_i = float(np.percentile(np.abs(off), 98)); amp = max(amp, amp_i)
+            if cache is not None: cache[(key, y, x)] = (off.astype(np.float32), amp_i)
     return amp
 
 
@@ -97,7 +104,7 @@ def apply_shading(rgb, lsc, clip_level, step=400):
         my = np.tile((np.arange(r0, r1, dtype=np.float32) * (g3.shape[0] - 1) / max(H - 1, 1))[:, None], (1, W))
         gm = cv2.remap(g3, mx[:r1 - r0], my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         band = rgb[r0:r1]
-        t = sstep((band.max(-1) / clip_level - 0.85) / 0.12)[..., None]
+        t = sstep((cmax(band) / clip_level - 0.85) / 0.12)[..., None]
         gm = gm + t * (gm.mean(-1, keepdims=True) - gm)
         band *= gm
     return float(g3.max())

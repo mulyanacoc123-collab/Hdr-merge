@@ -2,6 +2,7 @@
 Membungkus fungsi hdr_render (berkas hdr_render tidak diubah). Mask dihitung SEKALI di proxy dari tampilan netral,
 jadi preview, jendela 100% dan simpan memakai area yang sama. Gagal di mana pun -> gambar tanpa perlakuan + alasan di log."""
 import numpy as np, cv2, json, os, time, tempfile
+from fast3 import cmax, cmin, cmean
 
 R = None                                   # modul hdr_render, diisi install()
 MODES = ['Off', 'Aturan bawaan', 'TFLite', 'Otomatis']
@@ -135,10 +136,18 @@ def rules(f):
     smooth = 1 - sstep(std, .025, .06); rough = sstep(std, .04, .09); low = 1 - sstep(s, .18, .32)
     o = {}
     bluish = sstep(f['cb'].astype(np.float32) - f['cr'].astype(np.float32), 4, 12)                  # langit condong biru; kain/abu-abu netral tidak
-    sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .88, .95) * np.maximum(bluish, sstep(ev, 2.0, 3.0))) * sstep(v, .45, .6) * smooth * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
-    dusk = hue(f, 190, 250) * sstep(s, .14, .28) * sstep(v, .16, .28) * (1 - sstep(std, .04, .08)) * (1 - sstep(y, .3, .5))     # v35: langit senja redup
-    overcast = low * sstep(v, .7, .8) * smooth * (1 - sstep(y, .3, .5)) * sstep(ev, .8, 1.6)             # v37: langit mendung netral / hangat
-    o['langit'] = connected(np.maximum(np.maximum(sky, dusk), overcast).astype(np.float32), 'top', .002)
+    bluish = sstep(f['cb'].astype(np.float32) - f['cr'].astype(np.float32), 4, 12)                  # langit condong biru; kain/abu-abu netral tidak
+    smooth_s = 1 - sstep(std, .035, .09)                                                            # v39: awan bertekstur tetap langit (dulu .025-.06)
+    sky = np.maximum(hue(f, 190, 250) * sstep(s, .10, .22), low * sstep(v, .88, .95) * np.maximum(bluish, sstep(ev, 2.0, 3.0))) * sstep(v, .45, .6) * smooth_s * (1 - sstep(y, .45, .7)) * sstep(ev, -.3, .6)
+    dusk = hue(f, 190, 250) * sstep(s, .14, .28) * sstep(v, .16, .28) * smooth_s * (1 - sstep(y, .3, .5))     # langit senja redup (v39: tidak untuk gelap gulita / noise warna)
+    overcast = low * sstep(v, .7, .8) * smooth_s * (1 - sstep(y, .3, .5)) * sstep(ev, .8, 1.6)           # langit mendung / putih terang
+    core = connected(np.maximum(np.maximum(sky, dusk), overcast).astype(np.float32), 'top', .002)
+    g_ = (core > .5).astype(np.uint8)
+    if g_.any():                                                                                     # v39: tumbuh ke piksel langit lebih lemah (tepi awan) yang tersambung, kecerahan mirip inti
+        vc = float(np.median(v[g_ > 0]))
+        cand = ((np.maximum(np.maximum(sky, dusk), overcast) > .2) & (v > vc - .15) & (std < .05)).astype(np.uint8)
+        for _ in range(4): g_ = cv2.dilate(g_, np.ones((7, 7), np.uint8)) & cand
+    o['langit'] = np.maximum(core, g_.astype(np.float32) * .85)
     green = hue(f, 65, 165) * sstep(s, .18, .3) * sstep(v, .08, .16)
     o['daun'] = green * sstep(std, .012, .03)
     near = cv2.dilate((o['daun'] > .4).astype(np.float32), np.ones((15, 15), np.uint8))
@@ -283,6 +292,7 @@ def ensure():
         if mode == 2 and status.startswith('TFLite GAGAL'): return None
         C['val'] = dict(masks=masks, pct=pct, par=[m.astype(np.float32) for m in (sat, det, hl, cnr, lnr, halo)], size=(w, h))
         L_ = cv2.cvtColor(base, cv2.COLOR_RGB2LAB)[..., 0]
+        C['val']['Lb'] = cv2.GaussianBlur(L_, (0, 0), 1.5)
         C['val']['mean'] = {k: float((L_ * m).sum() / max(float(m.sum()), 1.0)) for k, m in masks.items()}
     except Exception as e:
         STATUS = 'gagal: %s' % str(e)[:160]
@@ -325,18 +335,19 @@ def treat(e, d, full):
     Y = np.where(Y > knee, knee + (Y - knee) * (1 - .3 * s * np.clip(hl, 0, 1)), Y)
     ycc[..., 0] = np.clip(Y, 0, 1)
     out = np.clip(cv2.cvtColor(ycc.astype(np.float32), cv2.COLOR_YCrCb2RGB), 0, 1)
-    mx = out.max(-1)
+    mx = cmax(out)
     soft = np.where(mx > .94, .94 + .055 * np.tanh((mx - .94) / .055), mx)    # bahu anti-clipping
     return (out * (soft / np.maximum(mx, 1e-6))[..., None]).astype(np.float32)
 
 
 AREA_PARAMS = ('sat', 'satd', 'satb', 'con', 'rng', 'det', 'lum', 'hue', 'grad')
-SKY = dict(a_langit_gstr=0.0, a_langit_gang=270.0, a_langit_ghue=265.0, a_langit_gpos=0.5)
+SKY = dict(a_langit_gstr=0.0, a_langit_gang=270.0, a_langit_ghue=265.0, a_langit_gpos=0.5, wp_gstr=0.0, wp_gang=270.0, wp_ghue=265.0, wp_gpos=0.5)
 
 
-def sky_ramp(d, ang, pos):
-    """ramp 0..1 pada arah 'ang' derajat (0 = kanan, 90 = bawah, 270 = atas), dinormalkan ke luas langit; dihitung di proxy"""
-    m = d['masks']['langit']; h, w = m.shape
+def sky_ramp(d, ang, pos, m=None):
+    """ramp 0..1 pada arah 'ang' derajat (0 = kanan, 90 = bawah, 270 = atas), dinormalkan ke luas mask (langit atau area titik putih); dihitung di proxy"""
+    if m is None: m = d['masks']['langit']
+    h, w = m.shape
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     t = xx * np.cos(np.radians(ang)) + yy * np.sin(np.radians(ang))
     sel = m > .5
@@ -349,8 +360,8 @@ def sky_ramp(d, ang, pos):
 def user_treat(e, d, p, full):
     """pengaturan pengguna per area (kunci a_<area>_<param>), di ruang Lab, dibatasi mask area"""
     used = [k for k in KEYS if any(abs(p.get('a_%s_%s' % (k, n), 0.0)) > 1e-3 for n in AREA_PARAMS)]
-    gstr = p.get('a_langit_gstr', 0.0)
-    if not used and gstr <= 1e-3: return e
+    gstr = p.get('a_langit_gstr', 0.0); wstr = p.get('wp_gstr', 0.0)
+    if not used and gstr <= 1e-3 and wstr <= 1e-3: return e
     lab = cv2.cvtColor(np.clip(e, 0, 1).astype(np.float32), cv2.COLOR_RGB2LAB)
     L, a, b = lab[..., 0].copy(), lab[..., 1].copy(), lab[..., 2].copy()
     scale = max(1.0, max(L.shape) / 900.0)
@@ -380,14 +391,24 @@ def user_treat(e, d, p, full):
             t = np.radians(45 * g('hue')); a2, b2 = a2 * np.cos(t) - b2 * np.sin(t), a2 * np.sin(t) + b2 * np.cos(t)
         if g('grad') != 0: b2 = b2 + 14 * g('grad') * np.clip((L - 50) / 40, -1, 1)     # terang hangat, gelap sejuk
         L = L + w * (L2 - L); a = a + w * (a2 - a); b = b + w * (b2 - b)
+    def grad(w, ramp, gs, hue_deg):
+        """gradasi buatan: warna dan gelap-terang di sepanjang ramp, hanya di dalam mask w"""
+        t = region(ramp, d['size'], e.shape).astype(np.float32); th = np.radians(hue_deg); k = w * gs * t
+        return k * (35 * np.cos(th)), k * (35 * np.sin(th)), k, w * gs * (6 * (1 - t) - 14 * t) * sstep(L, 5, 30)
     if gstr > 1e-3:
         ramp = sky_ramp(d, p.get('a_langit_gang', 270.0), p.get('a_langit_gpos', .5))
         if ramp is not None:
             w = np.clip(region(d['masks']['langit'], d['size'], e.shape), 0, 1).astype(np.float32)
-            t = region(ramp, d['size'], e.shape).astype(np.float32)
-            th = np.radians(p.get('a_langit_ghue', 265.0)); k = w * gstr * t
-            a = a + k * (35 * np.cos(th) - a) * .8; b = b + k * (35 * np.sin(th) - b) * .8
-            L = L + w * gstr * (6 * (1 - t) - 14 * t) * sstep(L, 5, 30)
+            ta, tb, k, dl = grad(w, ramp, gstr, p.get('a_langit_ghue', 265.0))
+            a = a + (ta - k * a) * .8; b = b + (tb - k * b) * .8; L = L + dl
+    if wstr > 1e-3 and d.get('Lb') is not None:                                # v39: gradasi di area TITIK PUTIH (langit terang masuk ke area ini)
+        lthr = 88.0 - 38.0 * p.get('wp_rng', 0.5)
+        wm = sstep(d['Lb'] - lthr, 0, max(100.0 - lthr, 1.0))
+        ramp = sky_ramp(d, p.get('wp_gang', 270.0), p.get('wp_gpos', .5), wm)
+        if ramp is not None:
+            w = np.clip(region(wm, d['size'], e.shape), 0, 1).astype(np.float32)
+            ta, tb, k, dl = grad(w, ramp, wstr, p.get('wp_ghue', 265.0))
+            a = a + (ta - k * a) * .8; b = b + (tb - k * b) * .8; L = L + dl
     out = np.stack([np.clip(L, 0, 100), a, b], -1).astype(np.float32)
     return np.clip(cv2.cvtColor(out, cv2.COLOR_LAB2RGB), 0, 1)
 

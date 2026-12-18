@@ -42,10 +42,12 @@ def global_model(ref8, cur8):
 
         def fn(x, y, co=co, deg=deg):
             u = (x - np.float32(c[0])) / np.float32(sc); v = (y - np.float32(c[1])) / np.float32(sc)
+            up = [np.ones_like(u), u]; vp = [np.ones_like(v), v]                       # v39: pangkat lewat perkalian (np.power float32 jauh lebih lambat)
+            for _ in range(2, deg + 1): up.append(up[-1] * u); vp.append(vp[-1] * v)
             dx = np.zeros_like(u); dy = np.zeros_like(u); k = 0
             for dd in range(deg + 1):
                 for j in range(dd + 1):
-                    t = u ** (dd - j) * v ** j; dx += co[k, 0] * t; dy += co[k, 1] * t; k += 1
+                    t = up[dd - j] * vp[j]; dx += co[k, 0] * t; dy += co[k, 1] * t; k += 1
             return dx, dy
         return fn, 'derajat %d, %d pasangan, sisa median %.2f px' % (deg, len(p), float(np.median(r)))
     return zero
