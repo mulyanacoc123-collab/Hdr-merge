@@ -55,7 +55,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
     "Warna" to listOf(
         Spec("temp", "Suhu warna (biru ← → kuning)", -1.5f, 1.5f, 0f),
         Spec("awb", "WB otomatis dari isi gambar (0 = pakai WB kamera)", 0f, 1f, 0.75f),
-        Spec("hlp", "Jaga langit / sorotan (0 = mati)", 0f, 1f, 1f),
+        Spec("hlp", "Jaga langit / sorotan (0 = mati)", 0f, 1f, 0.7f),
         Spec("tint", "Tint (hijau ← → magenta)", -1.5f, 1.5f, 0f),
         Spec("sat", "Saturasi", 0f, 3f, 0.94f),
         Spec("vibrance", "Vibrance (warna pucat saja)", 0f, 3f, 0.1f),
@@ -82,8 +82,8 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("dk_sat", "Saturasi area gelap", -1f, 1f, 0f),
     ),
     "Penajaman lanjutan & noise bayangan (lihat di 100%)" to listOf(
-        Spec("s_micro", "Tajam detail mikro / tekstur halus", 0f, 3f, 0f),
-        Spec("s_edge", "Tajam tepi", 0f, 3f, 0f),
+        Spec("s_micro", "Tajam detail mikro / tekstur halus", 0f, 3f, 0.5f),
+        Spec("s_edge", "Tajam tepi", 0f, 3f, 0.3f),
         Spec("s_local", "Kontras lokal", 0f, 2f, 0f),
         Spec("s_psh", "Lindungi bayangan dari penajaman", 0f, 1f, 0.6f),
         Spec("s_phl", "Lindungi highlight dari penajaman", 0f, 1f, 0.5f),
@@ -99,8 +99,8 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
     ),
     "Kedalaman & detail (lihat di 100%)" to listOf(
         Spec("depth", "Kedalaman (area gelap lebih dalam dan pekat)", 0f, 2.5f, 0f),
-        Spec("dehaze", "Dehaze (kurangi kabut)", 0f, 2.5f, 0f),
-        Spec("clarity", "Clarity (ketegasan tepi)", 0f, 3f, 0.55f),
+        Spec("dehaze", "Dehaze (kurangi kabut)", 0f, 2.5f, 0.2f),
+        Spec("clarity", "Clarity (ketegasan tepi)", 0f, 3f, 0.9f),
         Spec("nprot", "Lindungi dari noise: clarity/tekstur/ketajaman tidak menguatkan noise (0 = mati)", 0f, 6f, 3f),
         Spec("nmag", "Redam derau magenta (bintik warna) di area gelap", 0f, 2f, 1.5f),
         Spec("prot", "Lindungi area gelap dari dehaze/clarity/tekstur (0 = mati)", 0f, 1f, 0.85f),
@@ -350,14 +350,15 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     var semInfo by mutableStateOf("")
     var mergeDn by mutableStateOf(1f)                          // denoise saat merge: 0 mati, 0,6 lembut, 1 normal, 1,5 kuat
 
+    var gpuOn by mutableStateOf(true)                          // v40: pakai GPU (OpenCL) bila build OpenCV memilikinya dan terbukti lebih cepat
     var mergeFast by mutableStateOf(true)                      // v34: merge cepat (fastmerge.py); false = merge lama
 
     private fun semWrite() {
-        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay); put("mf", mergeDn.toDouble()); put("fast", mergeFast) }.toString()) }
+        runCatching { File(app.filesDir, "sem.json").writeText(JSONObject().apply { put("mode", semMode); put("overlay", semOverlay); put("mf", mergeDn.toDouble()); put("fast", mergeFast); put("gpu", gpuOn) }.toString()) }
     }
 
     init {
-        runCatching { val o = JSONObject(File(app.filesDir, "sem.json").readText()); semMode = o.optInt("mode", 3).coerceIn(0, 3); mergeDn = o.optDouble("mf", 1.0).toFloat(); mergeFast = o.optBoolean("fast", true) }
+        runCatching { val o = JSONObject(File(app.filesDir, "sem.json").readText()); semMode = o.optInt("mode", 3).coerceIn(0, 3); mergeDn = o.optDouble("mf", 1.0).toFloat(); mergeFast = o.optBoolean("fast", true); gpuOn = o.optBoolean("gpu", true) }
         semWrite()                                              // overlay selalu mulai mati
     }
 
@@ -371,6 +372,7 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun toggleGpu(on: Boolean) { gpuOn = on; semWrite() }
     fun toggleMergeFast(on: Boolean) { mergeFast = on; semWrite() }
     fun chooseMergeDn(v: Float) { mergeDn = v; semWrite() }
     fun chooseSem(m: Int) { semMode = m; semRefresh() }

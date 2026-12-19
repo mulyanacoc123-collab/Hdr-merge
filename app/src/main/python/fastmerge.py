@@ -1,7 +1,8 @@
 """fastmerge.py v34: merge bergaya HDR+ langsung di mosaik RAW. Tiap frame diselaraskan pada citra setengah resolusi, empat bidang CFA
 digeser sendiri-sendiri, ditimbang per piksel (noise, gerakan, clip, ketajaman), lalu demosaic HANYA SEKALI. Tanpa berkas sementara."""
 import numpy as np, cv2, os, gc
-import wave_b
+from concurrent.futures import ThreadPoolExecutor
+import wave_b, gpu
 from fast3 import cmax, cmin, cmean
 
 POS = ((0, 0), (0, 1), (1, 0), (1, 1))
@@ -40,34 +41,41 @@ def merge(load, files, expo, ref, ab, shp, SAT, demosaic, log):
     num = np.zeros((h, w, 4), np.float32); den = np.zeros((h, w), np.float32); single = None
     dark = int(np.argmin(E))
     order = [ref] + [i for i in range(n) if i != ref]
-    for i in order:
-        if i == ref:
-            x = r_norm; wt = ref_ok / r_var
-        else:
-            p = planes(i)
-            mx, my, how = wave_b.align_maps(r_img, gray8(p, i), dis)
-            remap = lambda a, border=cv2.BORDER_REFLECT, v=0: cv2.remap(a, mx, my, cv2.INTER_CUBIC if a.ndim == 3 else cv2.INTER_LINEAR, borderMode=border, borderValue=v)
-            x = remap(p) / E[i]
-            ok = remap(clipw(p), cv2.BORDER_CONSTANT, 0)
-            gray = cmean(x)
-            var = var_of(i, np.maximum(gray, 0))
-            d = cv2.boxFilter(gray - r_gray, -1, (5, 5))
-            tol = 9.0 * (var + r_var) / 20.0 + (0.03 * np.maximum(r_gray, 0)) ** 2 + 1e-6
-            rob = 1.0 / (1.0 + (d * d / tol) ** 2)
-            rob += (1 - ref_ok) * (1 - rob)                                     # acuan clip: tidak bisa menilai gerakan
-            wt = ok * rob.astype(np.float32) / var
-            if E[i] < 0.7 * E[ref]: wt *= mid
-            sharp = 1.0
-            if shp[i] is not None and shp[ref] is not None:
-                sharp = float(np.clip((shp[i] / shp[ref]) ** 4, 0.1, 1.0))
-                if sharp < 1: wt *= 1 - tex * (1 - sharp)
-            mag = np.hypot(mx - xx, my - yy)
-            log('  frame %d/%d: geser rata %.1f px, bobot gerak %.2f, ketajaman %.2f (%s)' % (i + 1, n, 2 * mag.mean(), float(rob.mean()), sharp, how))
-            del p, ok, var, d, tol, rob, mag, mx, my
-        if i == dark: single = x.copy()
-        num += x * wt[..., None]; den += wt
-        del x, wt
-        gc.collect()
+
+    def work(i):
+        """satu frame: selaraskan ke acuan, hitung bobot. Dapat berjalan paralel (OpenCV / numpy melepas GIL); mengembalikan (x, wt)"""
+        if i == ref: return r_norm, ref_ok / r_var
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)           # satu objek per pekerja (tidak aman-thread bila dibagi)
+        p = planes(i)
+        mx, my, how = wave_b.align_maps(r_img, gray8(p, i), dis)
+        remap = lambda a, border=cv2.BORDER_REFLECT, v=0: cv2.remap(a, mx, my, cv2.INTER_CUBIC if a.ndim == 3 else cv2.INTER_LINEAR, borderMode=border, borderValue=v)
+        x = remap(p) / E[i]
+        ok = remap(clipw(p), cv2.BORDER_CONSTANT, 0)
+        gray = cmean(x)
+        var = var_of(i, np.maximum(gray, 0))
+        d = cv2.boxFilter(gray - r_gray, -1, (5, 5))
+        tol = 9.0 * (var + r_var) / 20.0 + (0.03 * np.maximum(r_gray, 0)) ** 2 + 1e-6
+        rob = 1.0 / (1.0 + (d * d / tol) ** 2)
+        rob += (1 - ref_ok) * (1 - rob)                                     # acuan clip: tidak bisa menilai gerakan
+        wt = ok * rob.astype(np.float32) / var
+        if E[i] < 0.7 * E[ref]: wt *= mid
+        sharp = 1.0
+        if shp[i] is not None and shp[ref] is not None:
+            sharp = float(np.clip((shp[i] / shp[ref]) ** 4, 0.1, 1.0))
+            if sharp < 1: wt *= 1 - tex * (1 - sharp)
+        mag = np.hypot(mx - xx, my - yy)
+        log('  frame %d/%d: geser rata %.1f px, bobot gerak %.2f, ketajaman %.2f (%s)' % (i + 1, n, 2 * mag.mean(), float(rob.mean()), sharp, how))
+        return x, wt
+
+    nw = max(1, min(gpu.workers(), n - 1))
+    with ThreadPoolExecutor(max_workers=nw) as ex:
+        futs = {i: ex.submit(work, i) for i in order}
+        for i in order:                                                     # akumulasi berurutan -> hasil sama persis dengan satu pekerja
+            x, wt = futs.pop(i).result()
+            if i == dark: single = x.copy()
+            num += x * wt[..., None]; den += wt
+            del x, wt
+            gc.collect()
     dead = den < 1e-9
     out = num / np.maximum(den, 1e-9)[..., None]
     out[dead] = single[dead]

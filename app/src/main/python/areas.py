@@ -1,7 +1,9 @@
 """areas.py v30: semantic tuning per area. Mode 0=Off, 1=Aturan bawaan (heuristik), 2=TFLite, 3=Otomatis.
 Membungkus fungsi hdr_render (berkas hdr_render tidak diubah). Mask dihitung SEKALI di proxy dari tampilan netral,
 jadi preview, jendela 100% dan simpan memakai area yang sama. Gagal di mana pun -> gambar tanpa perlakuan + alasan di log."""
-import numpy as np, cv2, json, os, time, tempfile
+import numpy as np, cv2, json, os, time, tempfile, threading
+from concurrent.futures import ThreadPoolExecutor
+import gpu
 from fast3 import cmax, cmin, cmean
 
 R = None                                   # modul hdr_render, diisi install()
@@ -33,8 +35,10 @@ TONAL = ('cahaya', 'bayangan')
 VOC_VEH = (1, 2, 4, 6, 7, 14, 19)
 VOC_OBJ = (3, 5, 8, 9, 10, 11, 12, 13, 17, 18)
 STRENGTH = 1.0
-TILE, MARGIN, FEATHER = 1280, 256, 64
-CTX = None                                 # wilayah render saat ini (koordinat gambar penuh)
+TILE, MARGIN, FEATHER = 1024, 256, 64
+class _CtxTL(threading.local):
+    v = None                                   # wilayah render saat ini (koordinat gambar penuh); v40: per thread agar render potongan bisa paralel
+_CT = _CtxTL()
 C = {}                                     # cache sesi
 STATUS = ''
 ORIG = None                                # render_img asli
@@ -303,9 +307,9 @@ def ensure():
 def region(m, size, shape):
     """ambil wilayah CTX dari peta proxy, seukuran gambar yang dirender"""
     h, w = shape[:2]
-    if CTX is None or CTX[0] == 'full':
+    if _CT.v is None or _CT.v[0] == 'full':
         return cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-    _, X0, Y0, X1, Y1, Ww, Hh = CTX
+    _, X0, Y0, X1, Y1, Ww, Hh = _CT.v
     if (X1 - X0, Y1 - Y0) != (w, h): raise ValueError('wilayah 100%% tidak cocok (%dx%d vs %dx%d)' % (w, h, X1 - X0, Y1 - Y0))
     sx, sy = size[0] / float(Ww), size[1] / float(Hh)
     M = np.float32([[sx, 0, (X0 + .5) * sx - .5], [0, sy, (Y0 + .5) * sy - .5]])
@@ -372,7 +376,7 @@ def user_treat(e, d, p, full):
         # rata-rata area dari proxy yang sama untuk preview, 100% dan simpan
         mean = d.setdefault('mean', {}).get(k)
         if mean is None:
-            if CTX is not None and CTX[0] == 'full':
+            if _CT.v is not None and _CT.v[0] == 'full':
                 mean = float((L * w).sum() / max(float(w.sum()), 1.0)); d['mean'][k] = mean
             else: mean = 50.0
         L2 = L; a2 = a; b2 = b
@@ -472,7 +476,7 @@ def install(mod):
 
     def render_img(x, p, G, full=False, r=None, H=None):
         e = o_render(x, p, G, full=full, r=r, H=H)
-        if CTX is None: return e
+        if _CT.v is None: return e
         d = C.get('val')
         if d is None or cfg()[0] == 0: return e
         try:
@@ -483,10 +487,9 @@ def install(mod):
             log('perlakuan area gagal (%s): gambar tanpa perlakuan' % str(ex)[:160]); return e
 
     def with_ctx(ctx, fn, *a, **k):
-        global CTX
-        CTX = ctx
+        _CT.v = ctx
         try: return fn(*a, **k)
-        finally: CTX = None
+        finally: _CT.v = None
 
     def open_dng(path, scale=1.0):
         C.clear()
@@ -499,10 +502,9 @@ def install(mod):
         return o_close()
 
     def _globals(p):
-        global CTX
-        old, CTX = CTX, None
+        old, _CT.v = _CT.v, None
         try: return o_glob(p)
-        finally: CTX = old
+        finally: _CT.v = old
 
     def preview(js, out):
         ensure()
@@ -516,36 +518,50 @@ def install(mod):
         return with_ctx(box, o_crop, js, fx, fy, out, size, margin)
 
     def save(js, out):
-        """v36: SELALU resolusi penuh. Dirender per potongan bertumpang tindih (memori terbatas), sambungan dibaurkan."""
-        global CTX
+        """v36: SELALU resolusi penuh, dirender per potongan bertumpang tindih (memori terbatas), sambungan dibaurkan.
+        v40: potongan dirender paralel (gpu.workers()); penjumlahan tetap berurutan agar hasil sama persis dengan satu pekerja."""
         ensure(); C['saving'] = True
         try:
             p = mod.params(js); G = _globals(p)
             cam = mod._S['cam']; H, W = cam.shape[:2]; big = max(H, W)
+            nw = gpu.workers(); tile = TILE                                          # ukuran potongan tetap: hasil tidak bergantung jumlah pekerja
             res = np.zeros((H, W, 3), np.float32); tot = np.zeros((H, W), np.float32)
-            boxes = [(y, x) for y in range(0, H, TILE) for x in range(0, W, TILE)]
+            boxes = [(y, x) for y in range(0, H, tile) for x in range(0, W, tile)]
+
             def ramp(a0, a1, n):                       # bobot 1 di inti, turun linear di pita baur ke arah tetangga
                 c = np.arange(a0, a1, dtype=np.float32) + .5
                 up = np.clip((c - a0) / (2.0 * FEATHER), 0, 1) if a0 > 0 else 1.0
                 dn = np.clip((a1 - c) / (2.0 * FEATHER), 0, 1) if a1 < n else 1.0
                 return (np.ones_like(c) * up * dn).astype(np.float32)
-            for k, (y, x) in enumerate(boxes):
-                y0, y1 = max(0, y - FEATHER), min(H, y + TILE + FEATHER); x0, x1 = max(0, x - FEATHER), min(W, x + TILE + FEATHER)
+
+            def work(box):
+                y, x = box
+                y0, y1 = max(0, y - FEATHER), min(H, y + tile + FEATHER); x0, x1 = max(0, x - FEATHER), min(W, x + tile + FEATHER)
                 Y0, Y1 = max(0, y0 - MARGIN), min(H, y1 + MARGIN); X0, X1 = max(0, x0 - MARGIN), min(W, x1 + MARGIN)
-                CTX = ('crop', X0, Y0, X1, Y1, W, H)
-                t = mod.denoise(mod.cam_to_lin(cam[Y0:Y1, X0:X1], p, off=(X0, Y0), full=(W, H)), p)
-                e = mod.render_img(t, p, G, full=True, r=max(8, int(0.02 * big)), H=big)
+                _CT.v = ('crop', X0, Y0, X1, Y1, W, H)
+                try:
+                    t = mod.denoise(mod.cam_to_lin(cam[Y0:Y1, X0:X1], p, off=(X0, Y0), full=(W, H)), p)
+                    e = mod.render_img(t, p, G, full=True, r=max(8, int(0.02 * big)), H=big)
+                finally:
+                    _CT.v = None
                 e = e[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0]
                 wt = ramp(y0, y1, H)[:, None] * ramp(x0, x1, W)[None, :]
-                res[y0:y1, x0:x1] += e * wt[..., None]; tot[y0:y1, x0:x1] += wt
-                CTX = None; del t, e
-                log('simpan: potongan %d/%d' % (k + 1, len(boxes)))
+                return y0, y1, x0, x1, e * wt[..., None], wt
+
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=nw) as ex:
+                futs = [ex.submit(work, b) for b in boxes]
+                for k, fu in enumerate(futs):                                      # urutan tetap -> penjumlahan deterministik
+                    y0, y1, x0, x1, ew, wt = fu.result()
+                    res[y0:y1, x0:x1] += ew; tot[y0:y1, x0:x1] += wt; del ew, wt
+                    futs[k] = None
+                    if k % 4 == 0 or k + 1 == len(boxes): log('simpan: potongan %d/%d (%d pekerja)' % (k + 1, len(boxes), nw))
             res /= tot[..., None]; del tot
             mod.write_jpg(res, out, 95, dither=True)
-            Yf = mod.lum(res[::4, ::4]); log('resolusi penuh %dx%d' % (W, H))
+            Yf = mod.lum(res[::4, ::4]); log('resolusi penuh %dx%d, render %.0f s' % (W, H, time.time() - t0))
             log('done: p1 %.3f median %.3f p99 %.3f' % tuple(np.percentile(Yf, [1, 50, 99])))
         finally:
-            CTX = None; C['saving'] = False
+            _CT.v = None; C['saving'] = False
 
     global ORIG
     ORIG = o_render

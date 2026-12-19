@@ -2,7 +2,7 @@
 Membungkus hdr_render.render_img; semua kontrol 0 = keluaran identik dengan sebelumnya. Urutan penting: NR dulu, baru tajam."""
 import numpy as np, cv2
 
-NEW = dict(s_micro=0.0, s_edge=0.0, s_local=0.0, s_psh=0.6, s_phl=0.5, s_noise=1.5, nr_mg=0.0, nr_mid=0.0)
+NEW = dict(s_micro=0.5, s_edge=0.3, s_local=0.0, s_psh=0.6, s_phl=0.5, s_noise=1.5, nr_mg=0.0, nr_mid=0.0)
 R = None
 
 

@@ -266,6 +266,7 @@ private fun CamSettings(vm: MainVm, modifier: Modifier, onLog: () -> Unit) {
         Opt("Bracket otomatis: FOTO 3-9 frame menurut terang (cepat di adegan terang); MALAM = rana panjang menurut goyangan HP. Menggantikan Smart AE", cam.nine) { cam.nine = it }
         Opt("Fokus bayangan: 2x -2 EV, 2x 0 EV, sisanya +2 EV (mati = 3 kelompok -1,5/0/+1,5)", cam.shadowBurst) { cam.shadowBurst = it }
         Opt("Sensor penuh 16 MP (mode sesi 40971, OnePlus). Histogram viewfinder mati", cam.fullSensor) { cam.toggleFullSensor(it) }
+        Opt("Pakai GPU (OpenCL) bila tersedia dan terbukti lebih cepat; paralel CPU selalu aktif. Berlaku setelah aplikasi dibuka ulang", vm.gpuOn) { vm.toggleGpu(it) }
         Opt("Merge cepat (bergaya gcam). Matikan = merge lama: lebih lambat, sedikit lebih tajam", vm.mergeFast) { vm.toggleMergeFast(it) }
         Opt("Smart AE (FOTO): tahan ISO rendah menurut scene", cam.smartAe) { cam.smartAe = it }
         Opt("HP disandarkan / tripod (rana sampai 1/2 s; MALAM sampai 1 s). Otomatis aktif bila giroskop mendeteksi HP diam", cam.tripod) { cam.tripod = it }

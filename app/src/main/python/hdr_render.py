@@ -21,8 +21,8 @@ BAND_SIG = np.array([14, 13, 17, 24, 30, 24, 16, 24], np.float32)
 BAND_DIR = np.sign(((95 - BAND_HUE + 180) % 360) - 180).astype(np.float32)   # arah gradasi: bagian terang bergeser ke arah kuning (hangat), bagian gelap sebaliknya
 
 DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, blackpt=0.0, midtone=0.0,
-                temp=0.0, tint=0.0, sat=0.94, vibrance=0.1, awb=0.75, hlp=1.0, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
-                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.55, texture=0.25, dehaze=0.0, sharp=1.6, denoise=0.0, cdenoise=1.0, defringe=1.0,
+                temp=0.0, tint=0.0, sat=0.94, vibrance=0.1, awb=0.75, hlp=0.7, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
+                depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.9, texture=0.25, dehaze=0.2, sharp=1.6, denoise=0.0, cdenoise=1.0, defringe=1.0,
                 prot=0.85, prot_th=0.3, shlim=2.0, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
                 rng_area=1.0, gmax=2.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
