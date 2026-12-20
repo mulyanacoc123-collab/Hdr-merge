@@ -112,6 +112,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     except Exception: pass
     stripes = {}
 
+    dpc_on = True; dpc_n = {}
     rawc = {}; sc = {}                                                                 # v39: mosaik mentah dibaca sekali (bila muat) + offset garis tersimpan
     keep_raw = n * os.path.getsize(files[0]) < 450e6
 
@@ -121,6 +122,9 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
             raw = tifffile.imread(files[i])
             if keep_raw: rawc[i] = raw
         a = load_bayer(files[i], metas[i]['bl'], raw); stripes[i] = wave_a.destripe(a, SAT, sc, i)
+        if dpc_on:
+            if i not in dpc_n: dpc_n[i] = wave_a.dpc(a, metas[i]['iso'], SAT)
+            else: wave_a.dpc(a, metas[i]['iso'], SAT)
         return a
 
     # ---------- pass 1: exposures ----------
@@ -154,6 +158,7 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     ab = [(side.get('noise') or {}).get(os.path.basename(f_)) or (1.504 * m['iso'] / 1600., 0.4) for f_, m in zip(files, metas)]
     shp = wave_b.sharpness(G, expo, [v[0] for v in ab], [v[1] for v in ab], SAT)
     del G; gc.collect()
+    if dpc_n: P('piksel rusak (dingin/panas) dikoreksi per frame:', ', '.join(str(dpc_n[i]) for i in sorted(dpc_n)))
     P('exposure vs brightest frame (stops):', ', '.join('%s %+.2f' % (os.path.basename(f)[-24:-4], np.log2(e)) for f, e in zip(files, expo)))
     dup = [(i, j) for i in range(n) for j in range(i + 1, n) if abs(np.log2(expo[i] / expo[j])) < 0.15]
     if dup: P('note: %d frame pairs have (almost) identical exposure -> they average noise, they do not add range' % len(dup))
@@ -288,10 +293,11 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
     import hdr_merge_linear as HL
     neutralize_floor(merged, np.mean([m['neutral'] for m in metas], 0))
     peak, shoulder = HL.shoulder_pack(merged, SAT, peak)                                      # rentang lebar: tekan sorotan agar bayangan tidak berundak (16-bit)
-    m0 = metas[0]; k = 65535. / peak; c = peak / SAT
+    PED = float(int(np.clip(12 * 65535. / peak, 256, 9830)))                                  # v41: pedestal 16-bit setara ~12 DN (maks 15%): noise negatif tidak lagi terpotong ke 0 (bias warna di area gelap)
+    m0 = metas[0]; k = (65535. - PED) / peak; c = peak / SAT
     gmed = float(np.median(merged[::4, ::4, 1])) / peak
     be_ev = float(np.clip(np.log2(0.22 / max(gmed, 1e-6)), 0.0, min(2.0, 3.5 if shoulder else np.log2(max(c, 1.0)) + 1.0))); P('default brightness: BaselineExposure %+.2f EV (median lands near mid-grey)' % be_ev)
-    data = np.clip(merged * k + 0.5, 0, 65535).astype(np.uint16)
+    data = np.clip(merged * k + (PED + 0.5), 0, 65535).astype(np.uint16)
     neutral = np.mean([m['neutral'] for m in metas], 0)
     rat = lambda vals, den=100000: [x for v in vals for x in (int(round(v * den)), den)]
     model = (m0['make'] + ' ' + m0['model']).encode()
@@ -300,11 +306,11 @@ def merge(folder, out_dng, out_tiff=None, out_prev=None):
             (271, 2, len(m0['make']) + 1, m0['make'], True), (272, 2, len(m0['model']) + 1, m0['model'], True),
             (50721, 10, 9, m0['cm'], True), (50778, 3, 1, 21, True),
             (50728, 5, 3, tuple(rat(neutral)), True),
-            (50714, 4, 3, (0, 0, 0), True), (50717, 4, 3, (65535, 65535, 65535), True),
+            (50714, 4, 3, (int(PED), int(PED), int(PED)), True), (50717, 4, 3, (65535, 65535, 65535), True),
             (50730, 10, 1, (int(round(be_ev * 100000)), 100000), True),
             (274, 3, 1, m0['orient'], True)]
     if m0.get('fm'): tags.append((50964, 10, 9, m0['fm'], True))
-    tifffile.imwrite(out_dng, data, photometric=34892, compression=None, extratags=tags, subfiletype=0, planarconfig='contig', description='hdr_peak_over_sat=%.5f' % c + (' hdr_shoulder=%.6f,%.6f' % shoulder if shoulder else '') + (' hdr_lsc=1' if lsc or side.get('lsc_done') else ''), metadata=None)
+    tifffile.imwrite(out_dng, data, photometric=34892, compression=None, extratags=tags, subfiletype=0, planarconfig='contig', description='hdr_peak_over_sat=%.5f hdr_ped=%d' % (c, int(PED)) + (' hdr_shoulder=%.6f,%.6f' % shoulder if shoulder else '') + (' hdr_lsc=1' if lsc or side.get('lsc_done') else ''), metadata=None)
     P('wrote', out_dng, '(%.1f MB)' % (os.path.getsize(out_dng) / 1e6))
     if out_tiff or out_prev:
         cm = (np.array(m0['cm'][0::2], float) / np.array(m0['cm'][1::2], float)).reshape(3, 3)

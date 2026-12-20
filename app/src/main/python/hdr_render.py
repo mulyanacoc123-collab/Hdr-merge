@@ -24,7 +24,7 @@ DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, bla
                 temp=0.0, tint=0.0, sat=0.94, vibrance=0.1, awb=0.75, hlp=0.7, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.9, texture=0.25, dehaze=0.2, sharp=1.6, denoise=0.0, cdenoise=1.0, defringe=1.0,
                 prot=0.85, prot_th=0.3, shlim=2.0, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
-                rng_area=1.0, gmax=2.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
+                rng_area=1.0, gmax=3.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
     for _c, _v in (('h', 0.0), ('s', 0.0), ('l', 0.0), ('x', 0.0)): DEFAULTS['cg%s_%s' % (_r, _c)] = _v
 for _b in BANDS:
@@ -96,12 +96,34 @@ def params(js):
 
 
 # ------------------------------------------------------------------ loading / colour
+def repair_zero(d, thr=8.0 / 65535.):
+    """v41: DNG lama (tanpa pedestal): noise negatif terpotong ke 0 di kanal R / B sementara G masih bersinyal -> warna kacau + bintik gelap.
+    Kanal nol dipulihkan = G x rasio warna tetangga yang valid (skala lebar). Mengembalikan jumlah piksel yang diperbaiki."""
+    G = d[..., 1]; n = 0
+    for c in (0, 2):
+        z = (d[..., c] <= 0) & (G > thr)
+        if float(z.mean()) < 2e-5: continue
+        vm = ((d[..., c] > 0) & (G > thr)).astype(np.float32)
+        sm = lambda a: cv2.GaussianBlur(cv2.resize(a, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA), (0, 0), 3.0)
+        num, den = sm(d[..., c] * vm), sm(G * vm)
+        glob = float(np.median(d[::8, ::8, c][vm[::8, ::8] > 0] / np.maximum(G[::8, ::8][vm[::8, ::8] > 0], 1e-6))) if vm.any() else 0.5
+        ratio = np.where(den > 1e-6, num / np.maximum(den, 1e-6), glob).astype(np.float32)
+        ratio = cv2.resize(ratio, (d.shape[1], d.shape[0]), interpolation=cv2.INTER_LINEAR)
+        d[..., c] = np.where(z, G * ratio, d[..., c]); n += int(z.sum())
+    return n
+
+
 def read_dng(path):
     with tifffile.TiffFile(path) as t:
-        pg = t.pages[0]; tg = pg.tags; d = pg.asarray().astype(np.float32) / 65535.
+        pg = t.pages[0]; tg = pg.tags; d = pg.asarray().astype(np.float32)
         tv = lambda name, code: (tg[name] if name in tg else tg[code]).value
         be = tv('BaselineExposure', 50730); be = be[0] / be[1]
         desc = str(tg[270].value) if 270 in tg else ''
+        ped = float(desc.split('hdr_ped=')[1].split()[0]) if 'hdr_ped=' in desc else 0.0         # v41: pedestal (noise negatif tersimpan)
+        d = (d - ped) / (65535. - ped)
+        if ped == 0:
+            nz = repair_zero(d)
+            if nz: P('DNG lama: %d piksel kanal 0 (noise terpotong) dipulihkan dari warna tetangga' % nz)
         if 'hdr_peak_over_sat=' in desc: be = float(np.log2(float(desc.split('hdr_peak_over_sat=')[1].split()[0])))
         an = tv('AsShotNeutral', 50728); neutral = np.array([an[0] / an[1], an[2] / an[3], an[4] / an[5]])
         c = tv('ColorMatrix1', 50721); cm = (np.array(c[0::2], float) / np.array(c[1::2], float)).reshape(3, 3)

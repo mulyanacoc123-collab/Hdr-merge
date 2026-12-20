@@ -42,7 +42,7 @@ val GROUPS: List<Pair<String, List<Spec>>> = listOf(
         Spec("key", "Kecerahan", 0.06f, 0.8f, 0.2f),
         Spec("rng", "Kompresi rentang (stop), kecil = bayangan terangkat", 2f, 14f, 6f),
         Spec("rng_area", "Area kompresi rentang (kiri = hanya bayangan, tengah = semua, kanan = hanya sorotan / bayangan terlindungi)", -1f, 1f, 1f),
-        Spec("gmax", "Batas pencerahan otomatis (EV); kecil = malam tetap gelap, noise tidak diangkat", 0f, 8f, 2f),
+        Spec("gmax", "Batas pencerahan otomatis (EV); kecil = malam tetap gelap, noise tidak diangkat", 0f, 8f, 3f),
         Spec("shadows", "Bayangan (angkat / turunkan)", -2f, 5f, 0f),
         Spec("highlights", "Highlight (tekan / angkat)", -2f, 5f, 0f),
         Spec("ev", "EV pusat (dari kamera: kecerahan mengikuti eksposur yang dipilih saat memotret)", -3f, 3f, 0f),

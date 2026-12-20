@@ -12,6 +12,25 @@ def sstep(t):
     t = np.clip(t, 0, 1); return t * t * (3 - 2 * t)
 
 
+_RING = np.ones((3, 3), np.uint8); _RING[1, 1] = 0
+
+
+def dpc(a, iso, sat):
+    """v41: koreksi piksel rusak (dingin / panas) pada mosaik RAW (a: float32, black sudah dikurangi, diubah di tempat). Piksel dianggap rusak bila
+    lebih rendah dari SEMUA 8 tetangga sewarna (atau lebih tinggi dari semuanya) dengan selisih > ~5 sigma noise: garis tipis / tepi tidak ikut
+    (tetangga sepanjang garis ikut tinggi). Diganti median tetangga. Mengembalikan jumlah piksel diperbaiki."""
+    n = 0; ai = 1.504 * float(iso) / 1600.0
+    for y in (0, 1):
+        for x in (0, 1):
+            q = np.ascontiguousarray(a[y::2, x::2])
+            lo = cv2.erode(q, _RING); hi = cv2.dilate(q, _RING); med = cv2.medianBlur(q, 3)
+            T = 5.0 * np.sqrt(ai * np.maximum(med, 0) + 3.0) + 4.0
+            bad = (q < lo - T) | (q > hi + T)                                         # area jenuh asli: tetangga ikut tinggi -> tidak ditandai
+            c = int(bad.sum())
+            if c: q[bad] = med[bad]; a[y::2, x::2] = q; n += c
+    return n
+
+
 def destripe(a, sat, cache=None, key=None):
     """a: mosaik float (black sudah dikurangi), diubah di tempat. Offset per kolom tiap bidang CFA, diukur di piksel gelap datar.
     Hanya diterapkan bila polanya sama di paruh atas dan bawah (ciri sensor, bukan noise). Kembalikan amplitudo terbesar (DN)."""
