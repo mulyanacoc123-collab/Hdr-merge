@@ -70,6 +70,11 @@ def setup(log=print, force=False):
         try: sc = _scaling()
         except Exception: sc = 1.0
         if sc < 1.25: STATE['workers'] = 1
+    try:
+        with open('/proc/meminfo') as f: ram = int(f.readline().split()[1]) / 1e6
+    except Exception:
+        ram = 8.0
+    if want <= 0 and ram < 5.0: STATE['workers'] = 1                                 # v42: HP 4 GB (mis. XZ2): satu potongan pada satu waktu
     use_gpu = bool(cfg.get('gpu', True))
     try:
         have = bool(cv2.ocl.haveOpenCL())

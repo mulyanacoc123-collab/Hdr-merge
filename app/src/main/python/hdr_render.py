@@ -24,7 +24,7 @@ DEFAULTS = dict(key=0.2, rng=6.0, shadows=0.0, highlights=0.0, contrast=0.0, bla
                 temp=0.0, tint=0.0, sat=0.94, vibrance=0.1, awb=0.75, hlp=0.7, pop=1.0, pop_green=1.0, pop_sky=1.0, pop_red=1.0,
                 depth=0.0, hue_l=0.0, vig=0.0, vig_shape=0.0, vig_g=0.0, vig_b=0.0, clarity=0.9, texture=0.25, dehaze=0.2, sharp=1.6, denoise=0.0, cdenoise=1.0, defringe=1.0,
                 prot=0.85, prot_th=0.3, shlim=2.0, nprot=3.0, nmag=1.5, nvis=0.02, ev=0.0, ai=0.0,
-                rng_area=1.0, gmax=3.0, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
+                rng_area=1.0, gmax=3.5, wp_lvl=0.0, wp_rng=0.5, wp_tint=0.0, wp_sat=0.0, dk_val=0.0, dk_sat=0.0, dk_th=30.0, dk_edge=0.5, cg_blend=0.5, cg_bal=0.0)
 for _r in 'smh':                              # color grading 3 arah: hue (derajat Lab), kekuatan, luminance, saturasi per rentang tonal
     for _c, _v in (('h', 0.0), ('s', 0.0), ('l', 0.0), ('x', 0.0)): DEFAULTS['cg%s_%s' % (_r, _c)] = _v
 for _b in BANDS:
@@ -223,7 +223,7 @@ def nlm_h(u8):
     f = u8.astype(np.float32); hp = f - cv2.GaussianBlur(f, (0, 0), 1.0)
     v = cv2.boxFilter(hp * hp, -1, (9, 9))[::6, ::6]; m = f[::6, ::6]
     v = v[(m > 4) & (m < 250)]
-    sig = float(np.sqrt(np.percentile(v, 30))) / 0.85 if v.size > 100 else 0.0
+    sig = float(np.sqrt(max(float(np.percentile(v, 30)), 0.0))) / 0.85 if v.size > 100 else 0.0
     return float(np.clip(0.7 * sig, 3.0, 12.0))
 
 
@@ -319,7 +319,7 @@ def noise_floor(Y):
     """v20: lantai noise piksel-ke-piksel sebagai fungsi tingkat terang lokal, diukur dari gambar itu sendiri (berlaku di preview, 100%, simpan).
     Residu high-pass -> varians lokal per tile -> per kelompok terang ambil persentil 20 (tile datar = lantai noise, tekstur tidak ikut)."""
     hp = Y - cv2.GaussianBlur(Y, (0, 0), 1.2)
-    v = cv2.boxFilter(hp * hp, -1, (15, 15))[::12, ::12].ravel(); m = cv2.boxFilter(Y, -1, (15, 15))[::12, ::12].ravel()
+    v = np.maximum(cv2.boxFilter(hp * hp, -1, (15, 15))[::12, ::12].ravel(), 0.0); m = cv2.boxFilter(Y, -1, (15, 15))[::12, ::12].ravel()      # v41: pembulatan bisa memberi nilai sedikit negatif -> sqrt = NaN -> piksel hitam
     qs = np.quantile(m, np.linspace(0, 1, 9)); idx = np.clip(np.searchsorted(qs, m, side='right') - 1, 0, 7)
     cen, sg = [], []
     for b in range(8):
@@ -494,6 +494,7 @@ def render_img(x, p, G, full=False, r=None, H=None):
 
 
 def write_jpg(e, out, q=92, dither=False):
+    e = np.nan_to_num(e, nan=0.0, posinf=1.0, neginf=0.0)                       # v41: jaring pengaman: NaN tidak boleh jadi piksel hitam acak
     if dither: e = np.clip(e + (np.random.default_rng(0).random(e.shape, dtype=np.float32) - 0.5) / 255., 0, 1)
     cv2.imwrite(out, cv2.cvtColor((np.clip(e, 0, 1) * 255 + 0.5).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, q])
 
@@ -504,7 +505,8 @@ def open_dng(path, scale=1.0):
     if scale < 0.999: cam = cv2.resize(cam, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)       # kamera: "hasil cepat" setengah resolusi
     sc = PROXY / max(cam.shape[:2])
     fm, lsc = read_extra(path)
-    est = estimate_neutral(cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), neutral)
+    with tifffile.TiffFile(path) as t_: isp_ = 'hdr_srgb=1' in str(t_.pages[0].tags[270].value if 270 in t_.pages[0].tags else '')   # v42: hasil YUV sudah WB dari ISP
+    est = None if isp_ else estimate_neutral(cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), neutral)
     if est is not None: P('WB otomatis: netral kamera R %.3f B %.3f -> dari gambar R %.3f B %.3f' % (neutral[0], neutral[2], est[0], est[2]))
     _GC.clear(); _S.clear(); _S.update(awb=est, fm=fm, lsc=lsc, cam=cam, neutral=neutral, cm=cm, proxy=cv2.resize(cam, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA))
     try:                                                                                # v23: tabel noise pada resolusi asli (σ vs terang), dipakai batas angkat bayangan yang sadar noise

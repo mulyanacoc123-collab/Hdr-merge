@@ -239,12 +239,15 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
 
     fun reopen() {
         val t = tex ?: return; val l = lens ?: return
-        if (!l.raw) { status = "Lensa ${l.label} tidak mendukung RAW (jalur YUV belum dibuat)"; return }
+        if (l.rawOpts.isEmpty()) { status = "Lensa ${l.label} tidak punya keluaran RAW maupun YUV yang bisa dipakai"; return }
         val o = opt ?: l.rawOpts.first()
         vm.viewModelScope.launch {
             camLock.withLock {
                 runCatching { engine.open(l, o, t); engine.startPreview(previewShot()); status = "" }
-                    .onFailure { status = "Kamera gagal dibuka: ${it.message}"; log(status) }
+                    .onFailure {
+                        status = "Kamera gagal dibuka: ${it.message}"; log(status)
+                        if (!l.raw && optIdx + 1 < l.rawOpts.size) { optIdx += 1; log("coba ukuran YUV lebih kecil: ${opt?.label}"); reopen() }
+                    }
             }
         }
     }
@@ -327,7 +330,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         }.toString()
         log("POTRET ${if (mode == 1) "PRO-" + (if (proCenter == 0) "AE" else "RANA") else if (mode == 2) "MALAM" else "FOTO"} | lensa ${l.label} | ${opt?.label} | preset ${vm.allPresets.getOrNull(pIdx)?.name} | orientasi ${orientTiff()}")
         log(txt)
-        if (!l.manual) log("PERINGATAN: lensa tanpa kontrol manual -> semua frame memakai eksposur otomatis yang sama")
+        if (!l.manual) log("lensa tanpa kontrol manual: bracket lewat kompensasi EV (frame diambil satu per satu, tahan HP tetap diam)")
         vm.viewModelScope.launch {
             done = 0; total = shots.size
             val r = runCatching { camLock.withLock { engine.burst(shots, dir, orientTiff()) { n -> done = n; beep() } } }
@@ -413,6 +416,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     fun diag() {
         val l = lens ?: return; val t = tex ?: return
         if (capturing) return
+        if (!l.raw) { status = "Diagnostik RAW hanya untuk kamera yang mendukung RAW"; return }
         capturing = true; status = "Diagnostik RAW berjalan… (jangan gerakkan HP)"
         val stamp = stampNow(); val dir = File(app.filesDir, "camera/diag_$stamp").apply { mkdirs() }
         vm.viewModelScope.launch {

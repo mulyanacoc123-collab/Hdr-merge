@@ -1,7 +1,7 @@
 """entry points called from Kotlin (Chaquopy). Progress lines are appended to a log file that the UI polls."""
 import traceback, os, glob, shutil, tempfile
 import hdr_merge, hdr_render, hdr_merge_linear, camera_raw, ai_tiles, areas, detail, fixes, mergefix, gpu
-import gc
+import gc, camera_yuv
 
 fixes.install(hdr_render)           # v32: denoise tanpa posterisasi
 mergefix.install(hdr_merge, hdr_merge_linear)    # v32: denoise sebelum dipotong 16-bit
@@ -23,6 +23,7 @@ def _setup(log_path):
     hdr_render.LOG = _log
     hdr_merge_linear.LOG = _log
     camera_raw.LOG = _log
+    camera_yuv.LOG = _log
     ai_tiles.LOG = _log
     gpu.setup(_log)
 
@@ -96,6 +97,9 @@ def cam_process(burst_dir, out_dng, out_jpg, params_json, scale, log_path, ai_cf
     _setup(log_path)
     _tmp_ready()
     try:
+        if camera_yuv.metas(burst_dir):                              # v42: kamera tanpa RAW (YUV)
+            ai_tiles.configure(ai_cfg)
+            return _safe(camera_yuv.process, burst_dir, out_dng, out_jpg, params_json, float(scale))
         return _safe(camera_raw.process, burst_dir, out_dng, out_jpg, params_json, float(scale), ai_cfg)
     finally:
         hdr_render.close(); _tmp_clean(); gc.collect()
