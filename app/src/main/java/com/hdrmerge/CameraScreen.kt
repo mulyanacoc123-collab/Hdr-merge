@@ -77,7 +77,11 @@ fun CameraScreen(vm: MainVm) {
     var showSettings by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
 
-    BackHandler { if (showSettings) showSettings = false else vm.cameraOn = false }
+    BackHandler { if (cam.recording) cam.stopVideo() else if (showSettings) showSettings = false else vm.cameraOn = false }
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(cam.mode) {
+        if (cam.mode == 3 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) askMic.launch(Manifest.permission.RECORD_AUDIO)
+    }
     LaunchedEffect(Unit) { cam.loadLenses(); cam.updateLut(); if (!granted) ask.launch(Manifest.permission.CAMERA) }
     LaunchedEffect(cam.lutOn) { cam.renderer.lutOn = cam.lutOn; cam.renderer.view?.requestRender() }
     DisposableEffect(Unit) {
@@ -101,6 +105,7 @@ fun CameraScreen(vm: MainVm) {
                 GLSurfaceView(c).apply {
                     setEGLContextClientVersion(3)
                     cam.renderer.view = this
+                    setEGLConfigChooser(RecordableConfig)
                     setRenderer(cam.renderer)
                     renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
                     holder.addCallback(object : SurfaceHolder.Callback {
@@ -123,6 +128,8 @@ fun CameraScreen(vm: MainVm) {
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0x66000000), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
             if (cam.status.isNotEmpty()) Text(cam.status, color = Color.White, fontSize = 12.sp,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
+            if (cam.recording) Text("● %02d:%02d  ketuk tombol merah untuk berhenti".format(cam.recSec / 60, cam.recSec % 60), color = Color(0xFFFF5252), fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp).background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
             if (showSettings) CamSettings(vm, Modifier.align(Alignment.TopCenter)) { showLog = !showLog; showSettings = false }
             if (showLog) Text(cam.lines.takeLast(22).joinToString("\n"), color = Color(0xFF9EFF9E), fontSize = 9.sp, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(top = 28.dp).background(Color(0xAA000000)).padding(6.dp).clickable { showLog = false })
@@ -145,11 +152,11 @@ fun CameraScreen(vm: MainVm) {
 
         // ---- mode
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            listOf("MALAM" to 2, "FOTO" to 0, "PRO" to 1).forEach { (name, m) ->
+            listOf("MALAM" to 2, "FOTO" to 0, "PRO" to 1, "VIDEO" to 3).forEach { (name, m) ->
                 val on = m == cam.mode
                 Text(name, color = if (on) Gold else Color.White, fontSize = 13.sp,
                     fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).clickable(enabled = !cam.capturing) { cam.switchMode(m) })
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).clickable(enabled = !cam.capturing && !cam.recording) { cam.switchMode(m) })
             }
         }
 
@@ -162,7 +169,7 @@ fun CameraScreen(vm: MainVm) {
                     modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).clip(CircleShape).background(Gold).padding(horizontal = 6.dp))
             }
             Box(Modifier.size(78.dp).clip(CircleShape).border(4.dp, Color.White, CircleShape).padding(8.dp).clip(CircleShape)
-                .background(if (cam.capturing) Color(0xFF888888) else if (cam.mode == 1) Gold else Color.White)
+                .background(if (cam.capturing) Color(0xFF888888) else if (cam.mode == 3) Color(0xFFE53935) else if (cam.mode == 1) Gold else Color.White)
                 .clickable(enabled = granted && !cam.capturing) { cam.shoot() })
             Box(Modifier.size(56.dp).clip(CircleShape).background(Color(0xFF222222)).clickable {
                 if (cam.lenses.isNotEmpty()) cam.selectLens((cam.lensIdx + 1) % cam.lenses.size)

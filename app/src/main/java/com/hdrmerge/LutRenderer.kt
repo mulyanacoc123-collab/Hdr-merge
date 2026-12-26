@@ -4,6 +4,11 @@ import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.opengl.EGL14
+import android.opengl.EGLExt
+import android.view.Surface
+import javax.microedition.khronos.egl.EGL10
+import javax.microedition.khronos.egl.EGLDisplay
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
@@ -29,6 +34,59 @@ class LutRenderer(private val onTexture: (SurfaceTexture) -> Unit, private val o
         put(floatArrayOf(-1f, -1f, 0f, 0f, 1f, -1f, 1f, 0f, -1f, 1f, 0f, 1f, 1f, 1f, 1f, 1f)); position(0)
     }
 
+    // ---- v43: perekaman video: frame yang sama (sudah ber-LUT) digambar juga ke Surface encoder
+    private val encLock = Any()
+    private var encTarget: Surface? = null
+    private var encFor: Surface? = null
+    private var encEgl: android.opengl.EGLSurface? = null
+    private var encW = 0; private var encH = 0
+    private var viewW = 0; private var viewH = 0
+
+    fun attachEncoder(s: Surface, w: Int, h: Int) {
+        synchronized(encLock) { encTarget = s; encW = w; encH = h }
+        view?.requestRender()
+    }
+
+    /** setelah fungsi ini kembali, tidak ada lagi penggambaran ke encoder (aman untuk menghentikan perekam) */
+    fun detachEncoder() {
+        synchronized(encLock) { encTarget = null }
+        view?.requestRender()
+    }
+
+    private fun dropEncoderSurface() {
+        encEgl?.let { EGL14.eglDestroySurface(EGL14.eglGetCurrentDisplay(), it) }
+        encEgl = null; encFor = null
+    }
+
+    private fun drawToEncoder() {
+        synchronized(encLock) {
+            val target = encTarget
+            if (target !== encFor) {
+                dropEncoderSurface()
+                if (target != null) {
+                    val dpy = EGL14.eglGetCurrentDisplay()
+                    val id = IntArray(1); EGL14.eglQueryContext(dpy, EGL14.eglGetCurrentContext(), EGL14.EGL_CONFIG_ID, id, 0)
+                    val cfg = arrayOfNulls<android.opengl.EGLConfig>(1); val num = IntArray(1)
+                    EGL14.eglChooseConfig(dpy, intArrayOf(EGL14.EGL_CONFIG_ID, id[0], EGL14.EGL_NONE), 0, cfg, 0, 1, num, 0)
+                    val es = EGL14.eglCreateWindowSurface(dpy, cfg[0], target, intArrayOf(EGL14.EGL_NONE), 0)
+                    if (es == null || es == EGL14.EGL_NO_SURFACE) onError("permukaan encoder gagal dibuat: ${EGL14.eglGetError()}") else encEgl = es
+                    encFor = target
+                }
+            }
+            val es = encEgl ?: return
+            val dpy = EGL14.eglGetCurrentDisplay(); val ctx = EGL14.eglGetCurrentContext()
+            val draw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW); val read = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+            if (EGL14.eglMakeCurrent(dpy, es, es, ctx)) {
+                GLES30.glViewport(0, 0, encW, encH)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                EGLExt.eglPresentationTimeANDROID(dpy, es, System.nanoTime())
+                EGL14.eglSwapBuffers(dpy, es)
+            }
+            EGL14.eglMakeCurrent(dpy, draw, read, ctx)
+            GLES30.glViewport(0, 0, viewW, viewH)
+        }
+    }
+
     /** LUT baru (n^3 x RGB, urutan B paling lambat, R paling cepat); dipakai pada frame berikutnya */
     fun setLut(bytes: ByteArray?, n: Int = 33) {
         synchronized(this) { lut = bytes; lutN = n; lutDirty = bytes != null; if (bytes == null) hasLut = false }
@@ -36,6 +94,7 @@ class LutRenderer(private val onTexture: (SurfaceTexture) -> Unit, private val o
     }
 
     override fun onSurfaceCreated(gl: GL10?, c: EGLConfig?) {
+        synchronized(encLock) { encEgl = null; encFor = null }               // konteks baru
         prog = program(VS, FS)
         if (prog == 0) return
         aPos = GLES30.glGetAttribLocation(prog, "aPos"); aTex = GLES30.glGetAttribLocation(prog, "aTex")
@@ -57,7 +116,7 @@ class LutRenderer(private val onTexture: (SurfaceTexture) -> Unit, private val o
         onTexture(s)
     }
 
-    override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) { GLES30.glViewport(0, 0, w, h) }
+    override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) { viewW = w; viewH = h; GLES30.glViewport(0, 0, w, h) }
 
     override fun onDrawFrame(gl: GL10?) {
         val s = st ?: return
@@ -83,6 +142,7 @@ class LutRenderer(private val onTexture: (SurfaceTexture) -> Unit, private val o
         quad.position(0); GLES30.glVertexAttribPointer(aPos, 2, GLES30.GL_FLOAT, false, 16, quad); GLES30.glEnableVertexAttribArray(aPos)
         quad.position(2); GLES30.glVertexAttribPointer(aTex, 2, GLES30.GL_FLOAT, false, 16, quad); GLES30.glEnableVertexAttribArray(aTex)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        drawToEncoder()
     }
 
     private fun program(vs: String, fs: String): Int {
@@ -114,5 +174,19 @@ void main() {
   vec3 g = texture(uLut, c * ((uN - 1.0) / uN) + 0.5 / uN).rgb;
   o = vec4(mix(c, g, uMix), 1.0);
 }"""
+    }
+}
+
+/** konfigurasi EGL yang boleh dipakai encoder video (EGL_RECORDABLE_ANDROID); bila tidak ada, konfigurasi biasa */
+object RecordableConfig : GLSurfaceView.EGLConfigChooser {
+    override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
+        fun pick(recordable: Boolean): EGLConfig? {
+            val a = mutableListOf(EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8, EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_RENDERABLE_TYPE, 0x40)
+            if (recordable) { a.add(0x3142); a.add(1) }
+            a.add(EGL10.EGL_NONE)
+            val cfg = arrayOfNulls<EGLConfig>(1); val n = IntArray(1)
+            return if (egl.eglChooseConfig(display, a.toIntArray(), cfg, 1, n) && n[0] > 0) cfg[0] else null
+        }
+        return pick(true) ?: pick(false) ?: error("tidak ada konfigurasi EGL")
     }
 }

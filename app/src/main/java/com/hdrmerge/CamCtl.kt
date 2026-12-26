@@ -63,6 +63,10 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     private var savedOpt = prefs.getString("opt", "") ?: ""
     val renderer = LutRenderer({ st -> vm.viewModelScope.launch { tex = st; reopen() } }, { log("GL: $it") })
 
+    var recording by mutableStateOf(false)                 // v43: video
+    var recSec by mutableIntStateOf(0)
+    private val recorder = VideoRecorder(app) { log(it) }
+    private var recTimer: Job? = null
     var lenses by mutableStateOf<List<LensInfo>>(emptyList())
     var lensIdx by mutableIntStateOf(0)
     var optIdx by mutableIntStateOf(0)                     // format/ukuran RAW lensa terpilih
@@ -252,10 +256,32 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
         }
     }
 
-    fun stop() { vm.viewModelScope.launch { camLock.withLock { engine.close() } } }
-    fun release() { engine.release(); runCatching { tone?.release() } }
+    fun stop() { stopVideo(); vm.viewModelScope.launch { camLock.withLock { engine.close() } } }
+    fun release() { stopVideo(); engine.release(); runCatching { tone?.release() } }
 
-    fun selectLens(i: Int) { if (i != lensIdx) { lensIdx = i; optIdx = 0; autoFocus(); reopen() } }
+    // ---- v43: video dengan preset (hanya bagian global preset, sama seperti viewfinder)
+    fun startVideo() {
+        if (recording || capturing || engine.lens == null) return
+        val pv = engine.previewSize ?: return
+        val audio = app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val t = recorder.start(pv.height / 2 * 2, pv.width / 2 * 2, deviceDeg, audio)
+        if (t == null) { status = "Video gagal dimulai (lihat log)"; return }
+        renderer.attachEncoder(t.surface, t.w, t.h)
+        recording = true; recSec = 0; status = if (audio) "" else "Merekam tanpa suara (izin mikrofon belum ada)"
+        recTimer = vm.viewModelScope.launch { while (isActive) { delay(1000); recSec += 1 } }
+    }
+
+    fun stopVideo() {
+        if (!recording) return
+        recording = false
+        recTimer?.cancel()
+        renderer.detachEncoder()
+        val path = recorder.stop()
+        status = if (path != null) "Video tersimpan: $path" else "Video tidak tersimpan (lihat log)"
+        log(status)
+    }
+
+    fun selectLens(i: Int) { if (!recording && i != lensIdx) { lensIdx = i; optIdx = 0; autoFocus(); reopen() } }
 
     // ---- fokus, EV, flash
     fun autoFocus() { focusMode = 0; focusPt = null; engine.autoFocus(); engine.startPreview(previewShot()) }
@@ -284,8 +310,9 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
     }
     fun toggleFlash() { flashOn = !flashOn; engine.flashOn = flashOn; engine.startPreview(previewShot()) }
     private fun beep(long: Boolean = false) { if (sound) runCatching { tone?.startTone(if (long) ToneGenerator.TONE_PROP_BEEP2 else ToneGenerator.TONE_PROP_BEEP, if (long) 200 else 70) } }
-    fun selectOpt(i: Int) { optIdx = i; reopen() }
+    fun selectOpt(i: Int) { if (recording) return; optIdx = i; reopen() }
     fun switchMode(m: Int) {
+        if (recording) return
         if (m == 1 && mode != 1 && !prefs.contains("iso")) fromMeter()                       // pertama kali: Pro mulai dari eksposur AE
         mode = m; engine.startPreview(previewShot())
     }
@@ -302,6 +329,7 @@ class CamCtl(private val vm: MainVm, private val app: Application) {
 
     // ---------------------------------------------------------------- memotret
     fun shoot() {
+        if (mode == 3) { if (recording) stopVideo() else startVideo(); return }
         val l = lens ?: return
         if (capturing || engine.lens == null) return
         capturing = true

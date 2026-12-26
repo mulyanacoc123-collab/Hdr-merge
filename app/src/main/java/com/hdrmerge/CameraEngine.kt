@@ -76,6 +76,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
     private var chars: CameraCharacteristics? = null
     private var opt: RawOpt? = null
     var lens: LensInfo? = null; private set
+    var previewSize: Size? = null; private set
     @Volatile var fullSensor = true              // v33: coba mode sesi vendor 40971 (RAW10 4656x3496 penuh di OnePlus 8)
     var sessionMode = 0; private set
 
@@ -150,6 +151,7 @@ class CameraEngine(ctx: Context, private val log: (String) -> Unit) {
             .filter { abs(it.width.toFloat() / it.height - ar) < 0.02f && it.width <= 1920 && it.height <= 1440 }
             .maxByOrNull { it.width * it.height } ?: Size(1440, 1080)
         tex.setDefaultBufferSize(pv.width, pv.height)
+        previewSize = pv
         val ps = Surface(tex); previewSurface = ps
         val rr = ImageReader.newInstance(o.size.width, o.size.height, o.format, if (o.format == ImageFormat.YUV_420_888) 6 else 10); rawReader = rr
         val ys = map.getOutputSizes(ImageFormat.YUV_420_888)
